@@ -6,23 +6,29 @@ import ImageIO
 // MARK: - Ink constants
 
 enum Ink {
-    static let names = ["Matte Black", "Photo Black", "Gray", "Light Gray", "Cyan",
-                        "Vivid Magenta", "Light Cyan", "Vivid Light Magenta", "Yellow", "Violet"]
-    static let rgb: [(Double, Double, Double)] = [
-        (0.20, 0.20, 0.20), (0.0, 0.0, 0.0), (0.60, 0.60, 0.60), (0.75, 0.75, 0.75),
-        (0.0, 0.68, 0.94), (0.93, 0.0, 0.55), (0.56, 0.85, 0.97), (0.97, 0.68, 0.80),
-        (1.0, 0.95, 0.0), (0.18, 0.19, 0.57),
-    ]
-    /// Brighter versions of the swatches for drawing on the dark UI (the two blacks and Violet vanish otherwise).
-    static let display: [(Double, Double, Double)] = [
-        (0.42, 0.44, 0.47), (0.13, 0.13, 0.14), (0.60, 0.60, 0.60), (0.78, 0.78, 0.78),
-        (0.0, 0.68, 0.94), (0.93, 0.0, 0.55), (0.56, 0.85, 0.97), (0.97, 0.68, 0.80),
-        (1.0, 0.95, 0.0), (0.32, 0.34, 0.85),
-    ]
-    /// The P900 prints with Matte Black on matte papers and Photo Black on glossy ones.
-    static let matteCodes: Set<String> = ["183", "53", "88", "17", "181", "14", "2", "155"]
+    private static let defaultNames = ["Matte Black", "Photo Black", "Cyan", "Magenta", "Yellow", "Photo Cyan",
+                                       "Photo Magenta", "Gray", "Photo Gray", "Red", "Blue", "Chroma Optimizer"]
+    /// Replaced by the printer's own marker names on the first reading, so levels line up with the right tank.
+    static var names: [String] = UserDefaults.standard.stringArray(forKey: "inkNames") ?? defaultNames
+    private static func swatch(_ name: String) -> (Double, Double, Double) {
+        let n = name.lowercased()
+        let light = n.contains("photo c") || n.contains("photo m") || n.contains("pc") || n.contains("pm")
+        if n.contains("matte") || n.contains("mbk") { return (0.42, 0.44, 0.47) }
+        if n.contains("photo black") || n.contains("pbk") { return (0.13, 0.13, 0.14) }
+        if n.contains("gray") || n.contains("grey") || n.contains("gy") { return (0.65, 0.65, 0.65) }
+        if n.contains("chroma") { return (0.85, 0.85, 0.90) }
+        if n.contains("cyan") || n == "c" || n == "pc" { return light ? (0.56, 0.85, 0.97) : (0.0, 0.68, 0.94) }
+        if n.contains("magenta") || n == "m" || n == "pm" { return light ? (0.97, 0.68, 0.80) : (0.93, 0.0, 0.55) }
+        if n.contains("yellow") || n == "y" { return (1.0, 0.95, 0.0) }
+        if n.contains("red") || n == "r" { return (0.88, 0.15, 0.12) }
+        if n.contains("blue") || n == "b" { return (0.20, 0.30, 0.85) }
+        return (0.5, 0.5, 0.5)
+    }
+    static var display: [(Double, Double, Double)] { names.map(swatch) }
+    static var rgb: [(Double, Double, Double)] { display }
     static func blackInk(forMedia code: String) -> String {
-        matteCodes.contains(code) ? "Matte Black" : "Photo Black"
+        let n = Canon.mediaName(code).lowercased()
+        return n.contains("matte") || Canon.isFineArt(code) ? "Matte Black" : "Photo Black"
     }
     static let sqInPer13x19: Double = 13 * 19
 }
@@ -76,46 +82,95 @@ struct ChannelStat: Identifiable {
 // MARK: - Reading the printer
 
 enum InkReader {
-    private static var cachedURI: String?
-    private static let wanted = ["marker-levels", "marker-names", "printer-state", "printer-state-reasons"]
-
-    /// The printer's own network address reports real ink levels, unlike the print queue.
-    /// Uses the address the print queue already has (ipp:// for an ethernet queue, or a Bonjour name).
-    private static func discoverURI(queue: String) -> String? {
-        guard let p = CUPS.printer(queue) else { return nil }
-        return CUPS.networkURI(forDeviceURI: p.deviceURI)
+    static func shell(_ exe: String, _ args: [String]) -> String? {
+        guard FileManager.default.isExecutableFile(atPath: exe) else { return nil }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: exe)
+        p.arguments = args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = Pipe()
+        do { try p.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(data: data, encoding: .utf8)
     }
 
-    private static func ask(_ uri: String) -> InkReading? {
-        guard let attrs = CUPS.attributes(uri: uri, names: wanted) else { return nil }
-        var levels = [Int](repeating: -1, count: Ink.names.count)
-        let nums = (attrs["marker-levels"] ?? []).compactMap { Int($0) }
-        for (i, n) in nums.enumerated() where i < levels.count { levels[i] = n }
-        let stateNum = Int(attrs["printer-state"]?.first ?? "") ?? 0
-        let state: String
-        switch stateNum {
-        case 3: state = "idle"
-        case 4: state = "processing"
-        case 5: state = "stopped"
-        default: state = "unknown"
+    private static var cachedURI: String?
+
+    /// The printer's own IPP endpoint reports real ink levels, unlike the print queue.
+    /// Prefers the address the CUPS queue already uses (works for ethernet queues set up with an
+    /// ipp:// address), then falls back to finding the printer on the network with Bonjour.
+    private static func discoverURI(queue: String) -> String? {
+        if let v = shell("/usr/bin/lpstat", ["-v", queue]),
+           let r = v.range(of: ": ") {
+            let uri = v[r.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if uri.hasPrefix("ipp://") || uri.hasPrefix("ipps://") { return uri }
         }
-        let reasons = (attrs["printer-state-reasons"] ?? []).joined(separator: ",")
+        for pattern in ["Canon PRO-1000*", "Canon*"] {
+            guard let out = shell("/usr/bin/ippfind", ["-T", "4", "-n", pattern]) else { continue }
+            let found = out.components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first { $0.hasPrefix("ipp") }
+            if let f = found { return f }
+        }
+        return nil
+    }
+
+    private static func ask(_ uri: String) -> String? {
+        shell("/usr/bin/ipptool", ["-tv", uri, "/usr/share/cups/ipptool/get-printer-attributes.test"])
+    }
+
+    private static func parse(_ out: String) -> InkReading? {
+        var levels = [Int](repeating: -1, count: Ink.names.count)
+        var state = "unknown"
+        var reasons = ""
+        for raw in out.components(separatedBy: "\n") where raw.trimmingCharacters(in: .whitespaces).hasPrefix("marker-names ") {
+            if let r = raw.range(of: " = ") {
+                let found = raw[r.upperBound...].split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+                if !found.isEmpty {
+                    Ink.names = found
+                    UserDefaults.standard.set(found, forKey: "inkNames")
+                    levels = [Int](repeating: -1, count: found.count)
+                }
+            }
+        }
+        for raw in out.components(separatedBy: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            guard let r = line.range(of: " = ") else { continue }
+            let value = String(line[r.upperBound...])
+            if line.hasPrefix("marker-levels ") {
+                let nums = value.split(separator: ",").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+                for (i, n) in nums.enumerated() where i < levels.count { levels[i] = n }
+            } else if line.hasPrefix("printer-state ") {
+                state = value
+            } else if line.hasPrefix("printer-state-reasons ") {
+                reasons = value
+            }
+        }
         if state == "unknown" && reasons.isEmpty { return nil }
         return InkReading(levels: levels, state: state, reasons: reasons)
     }
 
-    /// Reads supply levels straight from the printer, falling back to the print queue.
+    /// Reads supply levels straight from the printer, falling back to the CUPS queue.
     static func read(queue: String) -> InkReading? {
-        // 1. The printer's own network address (real levels)
-        var r: InkReading? = cachedURI.flatMap { ask($0) }
-        if r == nil {
-            cachedURI = discoverURI(queue: queue)
-            r = cachedURI.flatMap { ask($0) }
+        // 1. The printer's own IPP endpoint (real levels)
+        var uri = cachedURI
+        var out: String? = uri.flatMap { ask($0) }
+        if out == nil || parse(out!) == nil {
+            uri = discoverURI(queue: queue)
+            cachedURI = uri
+            out = uri.flatMap { ask($0) }
         }
-        if let r = r, r.hasLevels { return r }
+        if let o = out, let r = parse(o), r.hasLevels { return r }
 
-        // 2. The print queue on this Mac (usually reports -1 for every cartridge)
-        return ask("ipp://localhost/printers/\(queue)") ?? r
+        // 2. The print queue (usually reports -1 for every cartridge)
+        if let o = shell("/usr/bin/ipptool",
+                         ["-tv", "ipp://localhost/printers/\(queue)",
+                          "/usr/share/cups/ipptool/get-printer-attributes.test"]) {
+            return parse(o)
+        }
+        return nil
     }
 }
 
@@ -150,75 +205,15 @@ final class PrintStats: ObservableObject {
     @Published var snapshots: [InkSnapshot] = []
     @Published var reading: InkReading?
     @Published var readNote = ""
-    /// Last time the printer answered with levels, whether or not anything changed.
-    @Published var lastChecked: Date?
 
     private let dir: URL
 
     init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        dir = base.appendingPathComponent("P900Print", isDirectory: true)
+        dir = base.appendingPathComponent("PRO1000Print", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         records = load("prints.json")
-        for i in records.indices { records[i].paper = PaperCatalog.currentName(records[i].paper) }
         snapshots = load("ink.json")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.compactHistory() }
-    }
-
-    // MARK: Keeping history small
-
-    /// How many of the newest prints keep their full-size file copy.
-    static let keepFullCopies = 20
-    private var compacting = false
-
-    /// Older prints keep everything (thumbnail, settings, a reprintable copy), but the big TIFF is
-    /// swapped for a high quality JPEG, which is roughly a tenth of the size. Nothing is removed from history.
-    func compactHistory() {
-        guard !compacting else { return }
-        let newestFirst = records.sorted { $0.date > $1.date }
-        let old = newestFirst.dropFirst(Self.keepFullCopies)
-        let todo: [(UUID, String, String)] = old.compactMap { r in
-            guard let folder = r.folder, let name = r.sourceName else { return nil }
-            let ext = (name as NSString).pathExtension.lowercased()
-            guard ["tif", "tiff", "png"].contains(ext) else { return nil }
-            return (r.id, folder, name)
-        }
-        guard !todo.isEmpty else { return }
-        compacting = true
-        let root = Self.historyRoot.standardizedFileURL.path + "/"
-
-        DispatchQueue.global(qos: .background).async { [weak self] in
-            var changed: [UUID: String] = [:]
-            let fm = FileManager.default
-            for (id, folder, name) in todo {
-                let dir = URL(fileURLWithPath: folder)
-                let src = dir.appendingPathComponent(name)
-                // Only ever touch files inside the app's own history folder.
-                guard src.standardizedFileURL.path.hasPrefix(root), fm.fileExists(atPath: src.path) else { continue }
-                let newName = (name as NSString).deletingPathExtension + ".jpg"
-                let dst = dir.appendingPathComponent(newName)
-                guard let imgSrc = CGImageSourceCreateWithURL(src as CFURL, nil),
-                      let dest = CGImageDestinationCreateWithURL(dst as CFURL, "public.jpeg" as CFString, 1, nil) else { continue }
-                let opts: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.92]
-                CGImageDestinationAddImageFromSource(dest, imgSrc, 0, opts as CFDictionary)
-                guard CGImageDestinationFinalize(dest),
-                      let size = (try? fm.attributesOfItem(atPath: dst.path))?[.size] as? Int, size > 10_000 else {
-                    try? fm.removeItem(at: dst)
-                    continue
-                }
-                try? fm.removeItem(at: src)    // the JPEG exists and is non-empty, so the big copy can go
-                changed[id] = newName
-            }
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.compacting = false
-                guard !changed.isEmpty else { return }
-                for i in self.records.indices {
-                    if let n = changed[self.records[i].id] { self.records[i].sourceName = n }
-                }
-                self.store(self.records, "prints.json")
-            }
-        }
     }
 
     private func load<T: Decodable>(_ name: String) -> [T] {
@@ -241,7 +236,7 @@ final class PrintStats: ObservableObject {
     // MARK: Recording
 
     static let historyRoot: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Pictures/P900 Print History", isDirectory: true)
+        .appendingPathComponent("Pictures/PRO-1000 Print History", isDirectory: true)
 
     func openHistoryFolder() {
         try? FileManager.default.createDirectory(at: Self.historyRoot, withIntermediateDirectories: true)
@@ -263,7 +258,7 @@ final class PrintStats: ObservableObject {
                                                              properties: [.compressionFactor: 0.85])
     }
 
-    /// Logs a print and saves a copy of the file, a thumbnail and the settings in ~/Pictures/P900 Print History.
+    /// Logs a print and saves a copy of the file, a thumbnail and the settings in ~/Pictures/PRO-1000 Print History.
     func record(job: PrintJob, resultText: String, coverage: Double, mode: String,
                 thumbnail: NSImage?, settings: [String: String]) {
         var jobID = ""
@@ -279,6 +274,7 @@ final class PrintStats: ObservableObject {
                               blackInk: Ink.blackInk(forMedia: job.paper.mediaCode))
         rec.settings = settings
         let source = job.imageURL
+        let profile = job.paper.url
         let base = rec
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -295,6 +291,7 @@ final class PrintStats: ObservableObject {
                 if (try? fm.copyItem(at: source, to: dest)) != nil {
                     finished.sourceName = dest.lastPathComponent
                 }
+                try? fm.copyItem(at: profile, to: folder.appendingPathComponent("profile-" + profile.lastPathComponent))
                 if let t = thumbnail, let data = Self.jpeg(t, maxSide: 600) {
                     try? data.write(to: folder.appendingPathComponent("thumb.jpg"))
                 }
@@ -303,9 +300,14 @@ final class PrintStats: ObservableObject {
                 guard let self = self else { return }
                 self.records.append(finished)
                 self.store(self.records, "prints.json")
-                self.compactHistory()
             }
         }
+    }
+
+    /// Adds a finished record and writes the history file.
+    func add(_ r: PrintRecord) {
+        records.append(r)
+        store(records, "prints.json")
     }
 
     /// Removes a history entry (for a job that never printed) and moves its saved copy to the Trash.
@@ -326,7 +328,8 @@ final class PrintStats: ObservableObject {
     /// Never talk to the printer directly while a job is queued or printing: a second conversation
     /// with the printer at that moment is a suspect for it dropping offline.
     private static func queueIsBusy(_ queue: String) -> Bool {
-        !CUPS.jobs(queue).isEmpty
+        !(InkReader.shell("/usr/bin/lpstat", ["-o", queue]) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func refreshInk(queue: String, retryWhenBusy: Bool = false) {
@@ -352,7 +355,6 @@ final class PrintStats: ObservableObject {
                 }
                 if r.hasLevels {
                     self.readNote = "Levels read from the printer."
-                    self.lastChecked = Date()
                     let last = self.snapshots.last
                     if last == nil || last!.levels != r.levels {
                         self.snapshots.append(InkSnapshot(date: Date(), levels: r.levels,
@@ -395,8 +397,9 @@ final class PrintStats: ObservableObject {
     // MARK: Analytics
 
     private func uses(_ channel: Int, _ r: PrintRecord) -> Bool {
-        if channel == 0 { return r.blackInk == "Matte Black" }
-        if channel == 1 { return r.blackInk == "Photo Black" }
+        let n = Ink.names[channel].lowercased()
+        if n.contains("matte") || n.contains("mbk") { return r.blackInk == "Matte Black" }
+        if n.contains("photo black") || n.contains("pbk") { return r.blackInk == "Photo Black" }
         return true
     }
 
@@ -468,6 +471,7 @@ final class PrintStats: ObservableObject {
                               jobID: jobIDs.first ?? "",
                               blackInk: Ink.blackInk(forMedia: paper.mediaCode))
         rec.settings = settings
+        let profile = paper.url
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             var finished = rec
@@ -483,6 +487,7 @@ final class PrintStats: ObservableObject {
                 if (try? fm.copyItem(at: url, to: dest)) != nil {
                     finished.sourceName = dest.lastPathComponent
                 }
+                try? fm.copyItem(at: profile, to: folder.appendingPathComponent("profile-" + profile.lastPathComponent))
                 if let t = thumbnail, let data = Self.jpeg(t, maxSide: 600) {
                     try? data.write(to: folder.appendingPathComponent("thumb.jpg"))
                 }
@@ -491,7 +496,6 @@ final class PrintStats: ObservableObject {
                 guard let self = self else { return }
                 self.records.append(finished)
                 self.store(self.records, "prints.json")
-                self.compactHistory()
             }
         }
     }

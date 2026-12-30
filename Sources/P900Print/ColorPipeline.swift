@@ -49,14 +49,7 @@ enum ColorPipeline {
                            targetW: targetW, targetH: targetH,
                            paperProfile: paperProfile, intent: intent, blackPoint: blackPoint,
                            tagWithPaperProfile: tagWithPaperProfile, tone: tone) { ctx, _ in
-            let area = CGRect(x: 0, y: 0, width: targetW, height: targetH)
-            // A see-through image goes on paper white. Without this the empty buffer shows through,
-            // and transparent areas would print solid black.
-            if ![.none, .noneSkipLast, .noneSkipFirst].contains(full.alphaInfo) {
-                ctx.setFillColor(CGColor(gray: 1, alpha: 1))
-                ctx.fill(area)
-            }
-            ctx.draw(full, in: area)
+            ctx.draw(full, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
         }
     }
 
@@ -140,7 +133,8 @@ enum ColorPipeline {
         }
 
         // Tag the result so the PDF knows these numbers are already in paper space.
-        var destCS = CGColorSpaceCreateDeviceRGB()
+        // Canon path: tagging sRGB lets macOS pass the converted values through unchanged.
+        var destCS = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         if tagWithPaperProfile {
             if let d = try? Data(contentsOf: paperProfile), let cs = CGColorSpace(iccData: d as CFData) {
                 destCS = cs

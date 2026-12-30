@@ -11,15 +11,9 @@ let package = Package(
             exclude: ["LICENSE-lcms2.txt"],
             cSettings: [.define("CMS_NO_REGISTER_KEYWORD")]
         ),
-        // The Mac's printing library. Used in-process so the app never has to run command-line tools,
-        // which the App Store sandbox does not allow.
-        .systemLibrary(
-            name: "CCups",
-            path: "Sources/CCups"
-        ),
         .executableTarget(
             name: "P900Print",
-            dependencies: ["CLcms2", "CCups"],
+            dependencies: ["CLcms2"],
             path: "Sources/P900Print"
         ),
     ]

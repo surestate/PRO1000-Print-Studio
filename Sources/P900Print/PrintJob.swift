@@ -5,9 +5,7 @@ import CoreGraphics
 enum PrintQuality: String, CaseIterable {
     case high, max
     var label: String { self == .max ? "Max Quality" : "High Quality" }
-    var prtMode: String { self == .max ? "4" : "3" }
-    var qual: String { self == .max ? "52" : "36" }
-    var note: String { self == .max ? "5760 dpi · best for final prints" : "1440 dpi · fast, still photo quality" }
+    var note: String { self == .max ? "Best the driver allows for this paper" : "Faster, still photo quality" }
 }
 
 struct PrintJob {
@@ -62,7 +60,7 @@ struct PrintJob {
 
         if dryRun {
             DispatchQueue.main.async { NSWorkspace.shared.open(pdf) }
-            lines.append("PDF opened in Preview (nothing was sent to the printer).")
+            lines.append("PDF opened in Preview (nothing was sent to the printer). For viewing, the colours in this PDF are tagged with the paper profile so Preview shows them about as they will print; the file sent to the printer is made differently.")
             return lines.joined(separator: "\n")
         }
 
@@ -71,8 +69,6 @@ struct PrintJob {
                                         frontFeed: frontFeed, overcoat: overcoat,
                                         glossSmooth: glossSmooth, bottomEdge: bottomEdge, highSpeed: highSpeed,
                                         quality: quality, title: imageURL.displayName)
-        // CUPS has its own copy of the file now.
-        try? FileManager.default.removeItem(at: pdf)
         lines.append(result)
         return lines.joined(separator: "\n")
     }
@@ -80,7 +76,7 @@ struct PrintJob {
 
 enum PDFWriter {
     static func write(image: CGImage, layout: LayoutResult, title: String) throws -> URL {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("P900Print", isDirectory: true)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("PRO1000Print", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let stamp = Int(Date().timeIntervalSince1970)
         let safe = title.replacingOccurrences(of: "/", with: "-")
@@ -131,55 +127,31 @@ enum Spooler {
 
     /// Looks at the print queue (local only, never touches the USB link) before anything is sent.
     static func preflight(queue: String) -> Preflight {
-        if let p = CUPS.printer(queue), p.isOffline {
+        let status = (InkReader.shell("/usr/bin/lpstat", ["-p", queue]) ?? "").lowercased()
+        if status.contains("offline") || status.contains("disabled") || status.contains("paused") {
             return .offline("The printer looks offline or paused, so nothing was sent. Check that it is on and connected to the network (or USB), then try again.")
         }
-        let jobs = CUPS.jobs(queue).count
+        let jobs = (InkReader.shell("/usr/bin/lpstat", ["-o", queue]) ?? "")
+            .split(separator: "\n").filter { !$0.isEmpty }.count
         return jobs > 0 ? .queued(jobs) : .ok
     }
 
-    /// Finds the CUPS queue to print to. If the saved name no longer exists (for example after the
-    /// printer was re-added over the network), falls back to the first queue with "P900" in its name.
-    static func resolveQueue(_ preferred: String) -> String? {
-        let names = CUPS.printers().map(\.name)
-        if names.contains(preferred) { return preferred }
-        return names.first { $0.lowercased().contains("p900") }
-    }
+    /// Finds the Canon queue to print to.
+    static func resolveQueue(_ preferred: String) -> String? { Canon.findQueue(preferred: preferred) }
 
-    /// Sends the PDF to CUPS with the P900 driver options baked in.
+    /// Sends the PDF to CUPS with the Canon driver options.
+    /// The front-feed, overcoat and similar arguments are Epson features and are ignored.
     static func submit(pdf: URL, queue: String, sheet: SheetSize, bleed: Bool,
                        mediaCode: String, copies: Int,
                        frontFeed: Bool, overcoat: Bool, glossSmooth: Bool, bottomEdge: Bool, highSpeed: Bool,
                        quality: PrintQuality = .max, title: String) throws -> String {
-        // Front - Thick is the front feed path for thick fine art paper (Epson: paper over 0.5 mm).
-        let pageSize: String
-        let source: String
-        if frontFeed {
-            pageSize = sheet.ppdName + (bleed ? ".SheetNMgnRet" : ".SheetMax")
-            source = bleed ? "41" : "31"   // 41 = Front - Thick, Borderless Retain Size; 31 = Front - Thick
-        } else {
-            pageSize = bleed ? sheet.ppdName + ".4SideNMgnRet" : sheet.ppdName
-            source = bleed ? "40" : "2"    // 40 = Sheet, Borderless Retain Size; 2 = Sheet
-        }
-        var options: [(String, String)] = [
-            ("PageSize", pageSize),
-            ("EPIJ_Size", sheet.epijSize),
-            ("EPIJ_PSrc", source),
-            ("EPIJ_Medi", mediaCode),
-            ("EPIJ_Ink_", "1"),                  // EPSON PrecisionDot
-            ("EPIJ_Mode", "3"),                  // Advanced
-            ("EPIJ_CMat", "3"),                  // Off (No Color Management)
-            ("EPIJ_PrntMode", quality.prtMode),  // Max Quality = 4, High Quality = 3
-            ("EPIJ_Qual", quality.qual),          // SuperPhoto 5760 dpi = 52, Photo 1440 dpi = 36
-            ("EPIJ_Bi_D", highSpeed ? "1" : "0"), // High Speed (bidirectional)
-            ("EPIJ_FDet", "1"),                  // Finest Detail on
-            ("print-scaling", "none"),
-        ]
+        let options = try Canon.options(sheet: sheet, bleed: bleed, mediaCode: mediaCode, quality: quality)
 
-        if overcoat { options.append(("EPIJ_OvCt", "1")) }       // Black Enhance Overcoat
-        if glossSmooth { options.append(("EPIJ_AnGl", "1")) }    // Gloss Smoothing
-        if bottomEdge { options.append(("EPIJ_BEQP", "1")) }     // Bottom Edge Print Quality Priority
+        return try lp(pdf: pdf, queue: queue, options: options, copies: copies, title: title)
+    }
 
+    static func lp(pdf: URL, queue: String, options: [(String, String)],
+                   copies: Int, title: String) throws -> String {
         var args = ["-d", queue, "-n", String(max(1, copies)), "-t", title]
         for (k, v) in options {
             args.append("-o")
@@ -187,17 +159,21 @@ enum Spooler {
         }
         args.append(pdf.path)
 
-        // The same settings written as an lp command, kept in the log so a print can be repeated
-        // or checked by hand. The app itself no longer runs lp.
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/lp")
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        try p.run()
+        p.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let text = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+
         let cmd = "lp " + args.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " ")
-        let id: Int32
-        do {
-            id = try CUPS.submit(file: pdf, queue: queue, title: title, copies: copies, options: options)
-        } catch {
-            throw PipelineError.failed("The print system refused the job: \(error.localizedDescription)\n\(cmd)")
+        if p.terminationStatus != 0 {
+            throw PipelineError.failed("lp failed: \(text)\n\(cmd)")
         }
-        // "request id is" matches what lp used to print, so the history code can find the job ID.
-        let text = "request id is \(queue)-\(id) (1 file(s))"
         return "Sent to \(queue): \(text)\n\(cmd)"
     }
 }

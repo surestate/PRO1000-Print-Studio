@@ -8,10 +8,7 @@ struct LogView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Button { s.toggleLog() } label: { Label("Done", systemImage: "chevron.left") }
-                    .keyboardShortcut(.cancelAction)
-                    .help("Back to \(s.logReturnTab == .printer ? "Printer" : "Print") (Esc)")
-                Text("Log").font(.headline).padding(.leading, 6)
+                Text("Log").font(.headline)
                 Text("\(s.activity.count) lines").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("Copy all") {

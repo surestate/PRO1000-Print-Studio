@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 
-// MARK: - Epson P900 driver constants (taken from the installed PPD)
+// MARK: - Canon PRO-1000
 
 struct MediaType: Identifiable, Hashable {
     let code: String
@@ -9,34 +9,12 @@ struct MediaType: Identifiable, Hashable {
     var id: String { code }
 }
 
-enum P900 {
-    static let defaultQueue = "EPSON_SC_P900_Series"
-
-    /// EPIJ_Medi codes from the P900 PPD.
-    static let mediaTypes: [MediaType] = [
-        MediaType(code: "183", name: "Fine Art Matte"),
-        MediaType(code: "27", name: "Ultra Premium Photo Paper Luster"),
-        MediaType(code: "157", name: "Baryta"),
-        MediaType(code: "13", name: "Premium Photo Paper Glossy"),
-        MediaType(code: "15", name: "Premium Photo Paper Semigloss"),
-        MediaType(code: "145", name: "Photo Paper Glossy"),
-        MediaType(code: "53", name: "Velvet Fine Art Paper"),
-        MediaType(code: "88", name: "UltraSmooth Fine Art Paper"),
-        MediaType(code: "17", name: "Watercolor Paper Radiant White"),
-        MediaType(code: "181", name: "Washi"),
-        MediaType(code: "14", name: "Ultra Premium Presentation Paper Matte"),
-        MediaType(code: "2", name: "Presentation Paper Matte"),
-        MediaType(code: "153", name: "Canvas Satin"),
-        MediaType(code: "155", name: "Canvas Matte"),
-        MediaType(code: "106", name: "Proofing Paper White Semimatte"),
-    ]
-
-    static func mediaName(_ code: String) -> String {
-        mediaTypes.first(where: { $0.code == code })?.name ?? "Media \(code)"
-    }
-
-    /// Pixels per inch the image is resampled to before color conversion.
-    static let targetPPI: Double = 360
+enum P900 {                       // original type name kept to limit changes
+    static var mediaTypes: [MediaType] { Canon.mediaTypes }
+    static func mediaName(_ code: String) -> String { Canon.mediaName(code) }
+    /// Pixels per inch the image is resampled to before color conversion (Canon's native input).
+    static let targetPPI: Double = 300
+    static var defaultQueue: String { Canon.findQueue() ?? "PRO-1000" }
 }
 
 // MARK: - Sheet sizes
@@ -44,28 +22,27 @@ enum P900 {
 struct SheetSize: Identifiable {
     let id: String
     let label: String
-    let ppdName: String     // PageSize value in the PPD
-    let epijSize: String    // EPIJ_Size value
     let paperW: Double      // points, portrait
     let paperH: Double
-    let margin: Double      // driver margin on every side, points
-    var markScale: Double = 1   // crop mark size relative to the standard marks; smaller sheets get smaller marks
+    var margin: Double = 14.2   // replaced from the driver once the paper is known
+    var markScale: Double = 1
 
-    /// "Borderless, Retain Size" pages are 14 pt larger than the paper on every side.
-    static let bleedExtra: Double = 14
+    /// Canon's driver does its own borderless enlargement, so the page is the paper size.
+    var bleedW: Double { paperW }
+    var bleedH: Double { paperH }
 
-    var bleedW: Double { paperW + 2 * SheetSize.bleedExtra }
-    var bleedH: Double { paperH + 2 * SheetSize.bleedExtra }
+    func resolved(for mediaCode: String) -> SheetSize {
+        var s = self
+        s.margin = Canon.margin(for: self, mediaCode: mediaCode)
+        return s
+    }
 
     static let all: [SheetSize] = [
-        SheetSize(id: "4x6", label: "4 × 6", ppdName: "EPKG", epijSize: "74",
-                  paperW: 288, paperH: 432, margin: 8.4, markScale: 0.5),
-        SheetSize(id: "letter", label: "8.5 × 11", ppdName: "Letter", epijSize: "4",
-                  paperW: 612, paperH: 792, margin: 8.4, markScale: 0.75),
-        SheetSize(id: "13x19", label: "13 × 19", ppdName: "EP13x19", epijSize: "10",
-                  paperW: 932.6, paperH: 1369.2, margin: 8.4),
-        SheetSize(id: "17x22", label: "17 × 22", ppdName: "EPUS_C", epijSize: "37",
-                  paperW: 1224, paperH: 1584, margin: 8.4),
+        SheetSize(id: "a4", label: "A4", paperW: 595.3, paperH: 841.9, markScale: 0.75),
+        SheetSize(id: "10x8", label: "10 × 8", paperW: 576, paperH: 720, markScale: 0.6),
+        SheetSize(id: "a3", label: "A3", paperW: 841.9, paperH: 1190.6),
+        SheetSize(id: "a3plus", label: "A3+", paperW: 932.6, paperH: 1369.2),
+        SheetSize(id: "a2", label: "A2", paperW: 1190.6, paperH: 1683.8),
     ]
 }
 
@@ -209,7 +186,6 @@ struct LayoutResult {
     var otherCell: CGRect?  // the free half in half-sheet mode
     var cropMarks: Bool
     var markScale: Double   // crop mark size for this sheet
-    var halfMaxLong: Double? = nil  // half-sheet mode: longest photo edge that fits the half, points
 }
 
 enum LayoutEngine {
@@ -217,6 +193,8 @@ enum LayoutEngine {
     /// Largest white border around the photo, inches.
     static let maxBorderInches: Double = 0.5
     static let halfGap: Double = 36            // 0.5 in
+    /// Estimated extra loss on each edge from Canon's borderless enlargement: about 3 mm.
+    static let borderlessLossPoints: Double = 8.5
 
     /// Gap between the two prints when crop marks are on: room for both prints' marks, never under 0.5 in.
     static func halfGapWithMarks(markScale: Double) -> Double {
@@ -233,8 +211,7 @@ enum LayoutEngine {
                         hAlign: HAlign,
                         vAlign: VAlign,
                         half: HalfPosition,
-                        cropMarks: Bool,
-                        halfLongInches: Double = 0) -> LayoutResult {
+                        cropMarks: Bool) -> LayoutResult {
         let pw = max(Double(pixels.width), 1)
         let ph = max(Double(pixels.height), 1)
         let aspect = pw / ph
@@ -258,7 +235,6 @@ enum LayoutEngine {
 
         var rect: CGRect
         var other: CGRect? = nil
-        var halfMaxLong: Double? = nil
         let b = bleed ? 0 : min(max(borderInches, 0), maxBorderInches) * 72   // white border around the photo, points
 
         switch mode {
@@ -324,21 +300,13 @@ enum LayoutEngine {
                 h = Double(inner.height)
                 w = h * aspect
             }
-            // 0 fills the half. A chosen size sets the photo's long edge, never bigger than the half holds.
-            halfMaxLong = max(w, h)
-            if halfLongInches > 0 {
-                let k = min(halfLongInches * 72 / max(w, h), 1)
-                w *= k
-                h *= k
-            }
             rect = place(w, h, in: inner, hAlign: ha, vAlign: va)
         }
 
         return LayoutResult(canvasW: canvasW, canvasH: canvasH, pageW: pageW, pageH: pageH,
                             landscape: landscape, bleed: bleed, margin: sheet.margin,
                             rect: rect, trim: rect.insetBy(dx: CGFloat(-b), dy: CGFloat(-b)),
-                            otherCell: other, cropMarks: marks, markScale: sheet.markScale,
-                            halfMaxLong: halfMaxLong)
+                            otherCell: other, cropMarks: marks, markScale: sheet.markScale)
     }
 
     /// Puts a w x h box inside avail using the alignment. If the box is bigger than the space, it is centered.
@@ -374,155 +342,42 @@ struct PaperOverride: Codable {
 
 enum PaperCatalog {
     static func displayName(for file: String) -> String {
-        let base = (file as NSString).deletingPathExtension
-        let known: [String: String] = [
-            "cifa_p900_baryta2_310_p_bk": "Canson Baryta II",
-            "cifa_p900_ragphot310_m_bk": "Canson Rag Photographique",
-            "Hannemuele_PhotoRag": "Hahnemühle Photo Rag",
-        ]
-        if let k = known[base] { return k }
-        let epsonPrefix = "Epson_SC-P900_700_"
-        if base.hasPrefix(epsonPrefix) {
-            return "Epson " + splitCamel(String(base.dropFirst(epsonPrefix.count)))
+        var base = (file as NSString).deletingPathExtension
+        if base.hasPrefix("CN_PRO-1000_500_") {
+            return "Canon " + splitCamel(String(base.dropFirst("CN_PRO-1000_500_".count)))
         }
-        if base.hasPrefix("RR ") {
-            let rest = String(base.dropFirst(3)).replacingOccurrences(of: " EpP900", with: "")
-            return "Red River " + rest
-        }
-        return base.replacingOccurrences(of: "_", with: " ")
-    }
-
-    /// Print history stores the paper name, so records saved under an older, longer name
-    /// are renamed on load. That keeps one paper from being counted as two.
-    static func currentName(_ saved: String) -> String {
-        let renamed = [
-            "Canson Baryta II 310 (Cifa)": "Canson Baryta II",
-            "Canson Rag Photographique 310 (Cifa)": "Canson Rag Photographique",
-        ]
-        return renamed[saved] ?? saved
+        base = base.replacingOccurrences(of: "_", with: " ")
+        return base
     }
 
     static func splitCamel(_ s: String) -> String {
         var out = ""
         for (i, ch) in s.enumerated() {
-            if i > 0, ch.isUppercase, let last = out.last, last != " ", last != "-" {
-                out.append(" ")
-            }
+            if i > 0, ch.isUppercase, let last = out.last, last != " ", last != "-" { out.append(" ") }
             out.append(ch)
         }
         return out
     }
 
-    /// First guess at the Epson media type for a profile. Editable in the app.
-    /// Uses the paper maker's published SC-P900 setting when there is one, and a guess by paper type otherwise.
+    /// First guess at the Canon media type for a profile. Check each one in the app's Papers window.
     static func guessMedia(for file: String) -> String {
-        if let m = makerMedia(for: file) { return m }
-        let n = file.lowercased()
-        if n.contains("baryta") { return "157" }
-        if n.contains("luster") || n.contains("lustre") { return "27" }
-        if n.contains("canvassatin") { return "153" }
-        // Red River publishes Luster for its satin papers (UltraPro Satin); Arctic Polar Satin is no longer listed.
-        if n.hasPrefix("rr ") && n.contains("satin") { return "27" }
-        if n.contains("canvasmatte") { return "155" }
-        if n.contains("washi") { return "181" }
-        if n.contains("watercolor") { return "17" }
-        if n.contains("velvet") { return "53" }
-        if n.contains("ultrasmooth") { return "88" }
-        if n.contains("proofing") { return "106" }
-        if n.contains("presentationpapermatte") { return "14" }
-        if n.contains("premiumphotopapersemi") { return "15" }
-        if n.contains("premiumphotopaperglossy") { return "13" }
-        if n.contains("photopaperglossy") { return "145" }
-        if n.contains("palo duro") || n.contains("aurora") { return "183" }
-        if n.contains("satin") { return "15" }
-        if n.contains("gloss") { return "13" }
-        if n.contains("standard") { return "13" }
-        return "183"
+        let n = Canon.normalized((file as NSString).deletingPathExtension)
+        // Canon's own profiles carry the media name.
+        if let m = Canon.mediaTypes.filter({ n.contains(Canon.normalized($0.name)) })
+            .max(by: { $0.name.count < $1.name.count }) { return m.code }
+        let guess: String
+        if n.contains("baryta") { guess = "Baryta Photo Paper" }
+        else if n.contains("lust") { guess = "Photo Paper Pro Luster" }
+        else if n.contains("gloss") { guess = "Photo Paper Plus Glossy II" }
+        else if n.contains("rag") { guess = "Highest Density Fine Art Paper" }
+        else { guess = "Heavyweight Fine Art Paper" }
+        return Canon.mediaCode(named: guess) ?? Canon.mediaTypes.first?.code ?? ""
     }
 
-    /// The media type the paper maker publishes for the SC-P900/P700, or nil when the maker publishes none.
-    /// Sources: Moab's media setting in the profile file name, Canson's ICC page, Hahnemühle's P700/P900
-    /// printer-settings sheets and Red River's P700/P900 profile page (checked December 2026).
-    /// Table from codyo32's Windows port (codyo32/Print-Studio-Windows, Papers.cs MediaFor).
-    static func makerMedia(for file: String) -> String? {
-        let glossy = "13", semigloss = "15", luster = "27", velvet = "53", baryta = "157"
-        let presMatte = "14", watercolor = "17", canvasMatte = "155"
-        let base = (file as NSString).deletingPathExtension
-
-        func match(_ pattern: String, _ s: String) -> NSTextCheckingResult? {
-            let re = try! NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
-            return re.firstMatch(in: s, range: NSRange(s.startIndex..., in: s))
-        }
-        func group(_ m: NSTextCheckingResult, _ name: String, _ s: String) -> String {
-            guard let r = Range(m.range(withName: name), in: s) else { return "" }
-            return String(s[r])
-        }
-
-        // Moab: "MOAB <Paper> <Printer> <SETTING>", the last word is Moab's media setting.
-        if base.uppercased().hasPrefix("MOAB "), let m = match(#"\s(?<code>[A-Z]{2,4})$"#, base) {
-            switch group(m, "code", base).uppercased() {
-            case "WRW": return watercolor
-            case "EM", "EEM", "UPPM": return presMatte
-            case "PGP", "PPPG": return glossy
-            case "EPL": return luster
-            case "PPSG": return semigloss
-            case "VFA": return velvet
-            default: break
-            }
-        }
-
-        // Canson Infinity: cifa_<printer>_<code><weight>_<p|m>_bk
-        if let m = match(#"^cifa_[^_]+_(?<code>[a-z]+?)(?<v>2)?_?\d{3}"#, base) {
-            switch group(m, "code", base).lowercased() + group(m, "v", base) {
-            case "aqua", "edition", "ragphot", "ragphotd", "pmk", "velin": return velvet
-            case "baryta2", "lustre", "satin", "platine": return luster
-            case "gloss", "hgloss": return glossy
-            case "phdcanvas": return canvasMatte
-            default: break
-            }
-        }
-
-        // Hahnemühle: on the P900 every matte (MK) paper is Velvet Fine Art, every glossy (PK) paper Baryta.
-        // Monet and Leonardo are not on Hahnemühle's sheet.
-        if match("^HFA", base) != nil, match("Monet|Leonardo", base) == nil {
-            if match("_PK_", base) != nil { return baryta }
-            if match("_MK_", base) != nil { return velvet }
-        }
-
-        // Hahnemühle profiles renamed by hand ("Hannemuele_PhotoRag"): same rule, glossy papers by name.
-        if match("hahnem|hannem|hahnemuehle", base) != nil, match("^HFA", base) == nil {
-            if match("baryta|pearl|satin|gloss|lustre|luster|metallic", base) != nil { return baryta }
-            return velvet
-        }
-
-        // Red River: "RR <Paper> Ep<printer> [MK|PK]", with abbreviations spelled out before matching.
-        if base.uppercased().hasPrefix("RR ") {
-            var p = String(base.dropFirst(3))
-            let words: [(String, String)] = [
-                ("Arc Pol", "Arctic Polar"), ("PaloDuro SG", "Palo Duro SoftGloss"), ("PaloDuroSat", "Palo Duro Satin"),
-                ("PolPearlMetallic", "Polar Pearl Metallic"), ("Prem Matt", "Premium Matte"),
-                ("UPGloss", "UltraPro Gloss"), ("UPSatin", "UltraPro Satin"),
-            ]
-            for (from, to) in words { p = p.replacingOccurrences(of: from, with: to) }
-            let rr = String(p.lowercased().filter { $0.isLetter || $0.isNumber })
-            func has(_ k: String) -> Bool { rr.contains(k) }
-            if has("polarmatte") || has("premiummatte") || has("riverlinen") || has("papercanvas") { return presMatte }
-            if has("aurora") { return velvet }
-            // Palo Duro Smooth Rag and Etching are matte cotton papers (matte black ink), not luster.
-            if has("paloduro") && !has("softgloss") && (has("smooth") || has("etching") || has("rag")) { return velvet }
-            if has("trinityriver") { return velvet }
-            if has("hanji") || has("colorjet") { return presMatte }
-            if has("adhesivematte") { return "2" }   // Presentation Paper Matte
-            if has("arcticpolarluster") || has("bigbend") || has("paloduro") || has("polarlustermetallic")
-                || has("ultraprosatin") || has("ultraproluster") || has("ultraprosemiglossduo") { return luster }
-            if has("pecosgloss") || has("ultraprogloss") || has("polarglossmetallic") { return glossy }
-        }
-        return nil
-    }
-
+    /// Hides profiles that don't mention this printer. Tick them in the Papers window if needed.
     static func guessHidden(for file: String) -> Bool {
-        let n = file.lowercased()
-        return n.contains("canvas") || n.contains("washi") || n.contains("proofing") || n.contains("_standard")
+        let n = Canon.normalized(file)
+        return !(n.contains("pro1000") || n.contains("canpro"))
     }
 
     static func build(overrides: [String: PaperOverride]) -> [PaperPreset] {
@@ -550,7 +405,7 @@ enum ProfileScanner {
         [
             URL(fileURLWithPath: "/Library/ColorSync/Profiles"),
             FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/ColorSync/Profiles"),
-            URL(fileURLWithPath: "/Library/Printers/EPSON/InkjetPrinter2/ICCProfiles/EP2010HK2.profiles/Contents/Resources"),
+            URL(fileURLWithPath: "/Library/Printers/Canon"),
         ]
     }
 

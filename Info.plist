@@ -2,9 +2,9 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIdentifier</key><string>com.noahkalina.p900print</string>
-    <key>CFBundleName</key><string>Kalina Print Studio</string>
-    <key>CFBundleDisplayName</key><string>Kalina Print Studio</string>
+    <key>CFBundleIdentifier</key><string>com.finnbeales.pro1000print</string>
+    <key>CFBundleName</key><string>PRO-1000 Print Studio</string>
+    <key>CFBundleDisplayName</key><string>PRO-1000 Print Studio</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundleExecutable</key><string>P900Print</string>
     <key>CFBundlePackageType</key><string>APPL</string>

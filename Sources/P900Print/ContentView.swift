@@ -29,6 +29,8 @@ struct ContentView: View {
                         .frame(width: 380)
                     }
                 }
+            } else if s.tab == .negative {
+                NegativeView()
             } else {
                 StatsView()
             }
@@ -42,20 +44,6 @@ struct ContentView: View {
             s.themeTick += 1
         }
         .onAppear { mon.refresh(queue: s.queue) }
-        .onChange(of: mon.connectionProblem) { problem in
-            if let p = problem { s.logLine(p) }
-        }
-        .alert("Check the printer", isPresented: Binding(
-            get: { s.printWarning != nil },
-            set: { if !$0 { s.printWarning = nil } })) {
-            Button("Print anyway") { s.printAnyway() }
-            if s.printWarningIsPaper {
-                Button("Print, don't warn about paper again") { s.printAndStopPaperCheck() }
-            }
-            Button("Cancel", role: .cancel) { s.printWarning = nil }
-        } message: {
-            Text(s.printWarning ?? "")
-        }
         .onReceive(Timer.publish(every: 3, on: .main, in: .common).autoconnect()) { _ in
             mon.refresh(queue: s.queue)
         }
@@ -76,14 +64,12 @@ struct ContentView: View {
                     }
                     .pickerStyle(.inline)
                     Divider()
-                    Toggle("Show Date Photo Taken", isOn: $s.showDateTaken)
-                    Toggle("Warn When Printer Paper Setting Differs", isOn: $s.checkPaperSize)
-                    Button(s.tab == .log ? "Hide Log" : "Show Log") { s.toggleLog() }
+                    Button("Show Log") { s.tab = .log }
                         .keyboardShortcut("l", modifiers: .command)
                 } label: {
                     Image(systemName: s.palette.safelight ? "moon.fill" : "sun.max")
                 }
-                .help("Theme, display and log")
+                .help("Theme and log")
             }
             ToolbarItem(placement: .primaryAction) {
                 if showStatus { StatusPill() }
@@ -91,11 +77,12 @@ struct ContentView: View {
             ToolbarItem(placement: .principal) {
                 Picker("", selection: $s.tab) {
                     Text("Print").tag(AppTab.print)
+                    Text("Negative").tag(AppTab.negative)
                     Text("Printer").tag(AppTab.printer)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 180)
+                .frame(width: 270)
             }
         }
         .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
@@ -169,7 +156,7 @@ struct PreviewPane: View {
                                                      hCenter: s.hAlign == .center,
                                                      vCenter: s.vAlign == .middle,
                                                      onScale: { s.customScale = $0 })
-                                        : halfResize(l))
+                                        : nil)
                     } else if let blocked = s.pdfBlockedURL {
                         VStack(spacing: 12) {
                             Image(systemName: "doc.fill")
@@ -222,30 +209,20 @@ struct PreviewPane: View {
     }
 }
 
-extension PreviewPane {
-    /// Drag handles for half-sheet mode. The "scale" being dragged is the photo's long edge in inches.
-    fileprivate func halfResize(_ l: LayoutResult) -> ResizeInfo? {
-        guard s.mode == .half, let most = l.halfMaxLong else { return nil }
-        let side = s.halfPosition
-        return ResizeInfo(scale: Double(max(l.rect.width, l.rect.height)) / 72,
-                          hCenter: side == .top || side == .bottom,
-                          vCenter: side == .left || side == .right,
-                          onScale: { s.halfSize = $0 },
-                          limit: most / 72)
-    }
-}
-
 struct PagePreview: View {
     let layout: LayoutResult
     let image: NSImage
     var mask: NSImage? = nil
     let size: CGSize
     var resize: ResizeInfo? = nil
+    var window: CGRect? = nil      // tape opening for a digital negative
 
     var body: some View {
         let pad: CGFloat = 28
-        let scale = min((size.width - pad * 2) / CGFloat(layout.pageW),
-                        (size.height - pad * 2) / CGFloat(layout.pageH))
+        // In full bleed, leave room to show the parts of the photo that fall off the sheet.
+        let shownW = layout.bleed ? max(CGFloat(layout.pageW), layout.rect.width) : CGFloat(layout.pageW)
+        let shownH = layout.bleed ? max(CGFloat(layout.pageH), layout.rect.height) : CGFloat(layout.pageH)
+        let scale = min((size.width - pad * 2) / shownW, (size.height - pad * 2) / shownH)
         let pw = CGFloat(layout.pageW) * scale
         let ph = CGFloat(layout.pageH) * scale
         let r = layout.rect
@@ -269,6 +246,12 @@ struct PagePreview: View {
                     .strokeBorder(Color.gray.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
                     .padding(m)
             }
+            if let tw = window {
+                Rectangle()
+                    .strokeBorder(Color.red, style: StrokeStyle(lineWidth: 1, dash: [5, 3]))
+                    .frame(width: tw.width * scale, height: tw.height * scale)
+                    .offset(x: tw.minX * scale, y: (CGFloat(layout.pageH) - tw.maxY) * scale)
+            }
             if let oc = layout.otherCell {
                 Rectangle()
                     .strokeBorder(Color.blue.opacity(0.5), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
@@ -280,7 +263,7 @@ struct PagePreview: View {
                 let cur = max(info.scale, 0.0001)
                 let baseW = Double(r.width) / cur
                 let baseH = Double(r.height) / cur
-                let maxScale = info.limit ?? min(layout.pageW / baseW, layout.pageH / baseH)
+                let maxScale = min(layout.pageW / baseW, layout.pageH / baseH)
                 let half = CornerHandle.size / 2
                 ForEach(ResizeCorner.allCases) { c in
                     let px: CGFloat = (c.isRight ? r.maxX : r.minX) * scale
@@ -299,7 +282,31 @@ struct PagePreview: View {
         .coordinateSpace(name: "page")
         .frame(width: pw, height: ph, alignment: .topLeading)
         .clipped()
-        .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+        .overlay {
+            if layout.bleed {
+                // Canon enlarges borderless prints slightly, so this outer band is likely to be lost too.
+                let band = CGFloat(LayoutEngine.borderlessLossPoints) * scale
+                ZStack {
+                    Rectangle().strokeBorder(Color.red.opacity(0.35), lineWidth: band)
+                    Rectangle()
+                        .strokeBorder(Color.red, style: StrokeStyle(lineWidth: 1, dash: [5, 3]))
+                        .padding(band)
+                }
+                .allowsHitTesting(false)
+            }
+        }
+        .background(alignment: .topLeading) {
+            if layout.bleed {
+                // The whole photo, faded: whatever shows outside the sheet will not print.
+                Image(nsImage: image)
+                    .resizable()
+                    .frame(width: r.width * scale, height: r.height * scale)
+                    .opacity(0.35)
+                    .offset(x: r.minX * scale, y: (CGFloat(layout.pageH) - r.maxY) * scale)
+                    .allowsHitTesting(false)
+            }
+        }
+        .shadow(color: .black.opacity(layout.bleed ? 0 : 0.25), radius: 6, y: 2)
         .overlay(alignment: layout.landscape ? .trailing : .top) {
             FeedArrow(landscape: layout.landscape)
         }
@@ -334,14 +341,13 @@ struct FeedArrow: View {
     }
 }
 
-// MARK: - Drag to resize (Custom and Half sheet layouts)
+// MARK: - Drag to resize (Custom layout)
 
 struct ResizeInfo {
     var scale: Double           // current custom scale, 1 = 100%
     var hCenter: Bool           // photo grows from the middle sideways
     var vCenter: Bool           // photo grows from the middle up and down
     var onScale: (Double) -> Void
-    var limit: Double? = nil    // largest scale allowed; nil means as big as the page
 }
 
 enum ResizeCorner: CaseIterable, Identifiable {
@@ -363,7 +369,7 @@ struct CornerHandle: View {
     let previewScale: CGFloat   // screen points per page point
     let maxScale: Double
 
-    @ViewState private var startScale: Double?
+    @State private var startScale: Double?
 
     var body: some View {
         Rectangle()
@@ -398,7 +404,7 @@ struct CornerHandle: View {
 
 struct ControlsPane: View {
     @EnvironmentObject var s: AppState
-    @ViewState private var showPapers = false
+    @State private var showPapers = false
 
     private let numberFormat = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...2))
 
@@ -496,19 +502,6 @@ struct ControlsPane: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        HStack {
-                            Text("W")
-                            TextField("", value: halfWidthBinding, format: numberFormat)
-                                .frame(width: 60)
-                            Text("H")
-                            TextField("", value: halfHeightBinding, format: numberFormat)
-                                .frame(width: 60)
-                            Text(s.unitName)
-                            Spacer(minLength: 0)
-                            Button("Fill half") { s.halfSize = 0 }
-                                .controlSize(.small)
-                                .disabled(s.halfSize == 0)
-                        }
                         Text("Leaves the other half free for a second print of the same size, at least \(halfGapText) away.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -548,6 +541,12 @@ struct ControlsPane: View {
                     }
                     .labelsHidden()
                     GamutAdviceView()
+                    if let note = s.fitNote {
+                        Text(note)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     switchRow("Black point compensation", $s.blackPoint,
                               help: "Maps the photo's darkest black to the paper's darkest black so shadows keep their detail")
 
@@ -651,7 +650,7 @@ struct ControlsPane: View {
                         Button(role: .destructive) { s.cancelAllJobs() } label: {
                             Text("Cancel all jobs").frame(maxWidth: .infinity)
                         }
-                        .help("Clears every job from the P900 print queue")
+                        .help("Clears every job from the PRO-1000 print queue")
                     }
                     .controlSize(.large)
                     Picker("", selection: $s.printQuality) {
@@ -666,30 +665,13 @@ struct ControlsPane: View {
                         .foregroundStyle(.secondary)
                 }
 
-                DisclosureGroup("Extras (this paper)") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Toggle("Black Enhance Overcoat", isOn: Binding(get: { s.flag(\.overcoat) },
-                                                                      set: { s.setFlag(\.overcoat, $0) }))
-                        Toggle("Gloss Smoothing", isOn: Binding(get: { s.flag(\.glossSmooth) },
-                                                               set: { s.setFlag(\.glossSmooth, $0) }))
-                        Toggle("Bottom edge quality priority", isOn: Binding(get: { s.flag(\.bottomEdge) },
-                                                                            set: { s.setFlag(\.bottomEdge, $0) }))
-                        Toggle("High speed (prints both directions)", isOn: Binding(get: { s.flag(\.highSpeed, default: true) },
-                                                                                   set: { s.setFlag(\.highSpeed, $0) }))
-                        Text("These change how much ink goes down, so a custom profile may match a little less closely. Off by default.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.top, 6)
-                }
-
                 DisclosureGroup("Advanced") {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Text("Print queue")
                             TextField("", text: $s.queue)
                         }
-                        Toggle("Tag PDF with paper profile (tested: leave off)", isOn: $s.tagWithPaperProfile)
+                        Toggle("Tag PDF with paper profile (leave off)", isOn: $s.tagWithPaperProfile)
                         Toggle("Multi-page PDF printing", isOn: $s.pdfEnabled)
                         Button("Load test chart") { s.loadTestChart() }
                         Text("An 8.5 x 11 chart with color patches, gray steps, gradients and fine lines, for comparing settings on paper.")
@@ -733,12 +715,14 @@ struct ControlsPane: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 0)
+                if s.imageURL != nil {
+                    dateTakenBadge
+                }
             }
             if s.imageURL != nil {
                 Text("\(Int(s.pixelSize.width)) × \(Int(s.pixelSize.height)) px · \(Int(s.sourceDPI)) ppi · \(s.sourceProfileName)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if s.showDateTaken { dateTakenLine }
             }
         }
     }
@@ -756,20 +740,25 @@ struct ControlsPane: View {
         }
     }
 
-    /// The date the photo was taken, to write on the back of the print. Same style as the line above it.
-    @ViewBuilder private var dateTakenLine: some View {
-        if let d = s.dateTaken {
-            Text("Date photo taken: \(d.formatted(date: .abbreviated, time: .omitted))")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .help("Photo taken \(d.formatted(date: .long, time: .shortened))")
-        } else if !s.isPDF {
-            Text("Date photo taken: not in this file")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .help("This file has no capture date in its metadata")
+    /// The date the photo was taken, to write on the back of the print.
+    private var dateTakenBadge: some View {
+        Group {
+            if let d = s.dateTaken {
+                Text(d.formatted(date: .abbreviated, time: .omitted))
+                    .font(.callout.weight(.semibold))
+                    .padding(.horizontal, 8).padding(.vertical, 2)
+                    .background(RoundedRectangle(cornerRadius: 5).fill(s.palette.tile))
+                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(s.palette.line, lineWidth: 1))
+                    .textSelection(.enabled)
+                    .help("Photo taken \(d.formatted(date: .long, time: .shortened))")
+            } else {
+                Text("No date")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("This file has no capture date in its metadata")
+            }
         }
+        .fixedSize()
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -803,26 +792,6 @@ struct ControlsPane: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .padding(.top, 2)
-    }
-
-    private var halfWidthBinding: Binding<Double> { halfSideBinding(width: true) }
-    private var halfHeightBinding: Binding<Double> { halfSideBinding(width: false) }
-
-    /// One side of the half-sheet photo. Typing either side sets the other from the photo's shape.
-    private func halfSideBinding(width: Bool) -> Binding<Double> {
-        Binding(get: {
-                    guard let r = s.layout?.rect else { return 0 }
-                    return Double(width ? r.width : r.height) / 72 * s.unitFactor
-                },
-                set: { v in
-                    let side = Double(width ? s.pixelSize.width : s.pixelSize.height)
-                    let long = Double(max(s.pixelSize.width, s.pixelSize.height))
-                    guard v > 0, side > 0, let r = s.layout?.rect else { return }
-                    // Leaving the field without a real change keeps "fill" as it is.
-                    let shown = Double(width ? r.width : r.height) / 72 * s.unitFactor
-                    if abs(v - shown) < 0.006 { return }
-                    s.halfSize = v / s.unitFactor * long / side
-                })
     }
 
     private var scaleBinding: Binding<Double> {
@@ -864,21 +833,14 @@ struct ControlsPane: View {
 struct GamutAdviceView: View {
     @EnvironmentObject var s: AppState
 
-    /// A calm note about colors this paper can't print. It only looks like a warning when those colors
-    /// move a lot (an average shift of 10 or more, where the difference is obvious). There's no Auto-fit:
-    /// lowering saturation for the whole photo dulled colors that printed fine.
     var body: some View {
-        if let tip = s.gamutTip, let r = s.gamutReport {
-            let strong = r.meanShift >= 10
-            let pct = r.outFraction * 100
-            let pctText = pct < 10 ? String(format: "%.1f%%", pct) : String(format: "%.0f%%", pct)
+        if let tip = s.gamutTip {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: strong ? "exclamationmark.triangle.fill" : "info.circle")
-                        .foregroundStyle(strong ? s.palette.accent : Color.secondary)
-                    Text("About \(pctText) of this photo is outside what this paper can print. Relative keeps everything else exact; Perceptual compresses all colors to fit." + (strong ? " Those colors move a lot here, so compare both with Preview PDF." : ""))
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(s.palette.accent)
+                    Text(tip.text)
                         .font(.caption)
-                        .foregroundStyle(strong ? Color.primary : Color.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack(spacing: 8) {
@@ -888,14 +850,18 @@ struct GamutAdviceView: View {
                     if !s.showGamut {
                         Button("Show where") { s.showGamut = true }
                     }
+                    if let r = s.gamutReport, r.outFraction >= 0.02 {
+                        Button(s.fitting ? "Fitting…" : "Auto-fit") { s.fitColorsToPaper() }
+                            .disabled(s.fitting)
+                            .help("Lowers Saturation just enough to bring the photo (nearly) inside what this paper can print")
+                    }
                 }
                 .controlSize(.small)
             }
-            .padding(10)
+            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 6).fill(s.palette.tile))
-            .overlay(RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(strong ? s.palette.accent.opacity(0.6) : Color.clear, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(s.palette.accent.opacity(0.6), lineWidth: 1))
         }
     }
 }
