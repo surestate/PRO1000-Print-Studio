@@ -69,6 +69,8 @@ struct PrintJob {
                                         frontFeed: frontFeed, overcoat: overcoat,
                                         glossSmooth: glossSmooth, bottomEdge: bottomEdge, highSpeed: highSpeed,
                                         quality: quality, title: imageURL.displayName)
+        // CUPS has its own copy of the file now.
+        try? FileManager.default.removeItem(at: pdf)
         lines.append(result)
         return lines.joined(separator: "\n")
     }
@@ -127,12 +129,10 @@ enum Spooler {
 
     /// Looks at the print queue (local only, never touches the USB link) before anything is sent.
     static func preflight(queue: String) -> Preflight {
-        let status = (InkReader.shell("/usr/bin/lpstat", ["-p", queue]) ?? "").lowercased()
-        if status.contains("offline") || status.contains("disabled") || status.contains("paused") {
+        if let p = CUPS.printer(queue), p.isOffline {
             return .offline("The printer looks offline or paused, so nothing was sent. Check that it is on and connected to the network (or USB), then try again.")
         }
-        let jobs = (InkReader.shell("/usr/bin/lpstat", ["-o", queue]) ?? "")
-            .split(separator: "\n").filter { !$0.isEmpty }.count
+        let jobs = CUPS.jobs(queue).count
         return jobs > 0 ? .queued(jobs) : .ok
     }
 
@@ -159,21 +159,17 @@ enum Spooler {
         }
         args.append(pdf.path)
 
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/lp")
-        p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        try p.run()
-        p.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let text = (String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-
+        // The same settings written as an lp command, kept in the log so a print can be repeated
+        // or checked by hand. The app itself no longer runs lp.
         let cmd = "lp " + args.map { $0.contains(" ") ? "\"\($0)\"" : $0 }.joined(separator: " ")
-        if p.terminationStatus != 0 {
-            throw PipelineError.failed("lp failed: \(text)\n\(cmd)")
+        let id: Int32
+        do {
+            id = try CUPS.submit(file: pdf, queue: queue, title: title, copies: copies, options: options)
+        } catch {
+            throw PipelineError.failed("The print system refused the job: \(error.localizedDescription)\n\(cmd)")
         }
+        // "request id is" matches what lp used to print, so the history code can find the job ID.
+        let text = "request id is \(queue)-\(id) (1 file(s))"
         return "Sent to \(queue): \(text)\n\(cmd)"
     }
 }

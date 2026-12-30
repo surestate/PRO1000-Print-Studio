@@ -139,13 +139,14 @@ struct LayoutSettings {
     var vAlign: VAlign
     var half: HalfPosition
     var cropMarks: Bool
+    var halfSize: Double
 
     func layout(sheet: SheetSize, pixels: CGSize, dpi: Double) -> LayoutResult {
         LayoutEngine.compute(sheet: sheet, mode: mode, orientation: orientation,
                              pixels: pixels, dpi: dpi,
                              borderInches: border, customScale: customScale,
                              hAlign: hAlign, vAlign: vAlign, half: half,
-                             cropMarks: cropMarks)
+                             cropMarks: cropMarks, halfLongInches: halfSize)
     }
 }
 
@@ -328,8 +329,7 @@ struct PDFPrintJob {
     private func waitForRoom(progress: (String) -> Void, shouldStop: () -> Bool) -> Bool {
         while true {
             if shouldStop() { return false }
-            let n = (InkReader.shell("/usr/bin/lpstat", ["-o", queue]) ?? "")
-                .split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.count
+            let n = CUPS.jobs(queue).count
             if n <= 1 { return true }
             progress("Next pages are ready; waiting for the printer (\(n) jobs in the queue)…")
             Thread.sleep(forTimeInterval: 5)

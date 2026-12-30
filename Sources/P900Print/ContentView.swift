@@ -44,6 +44,20 @@ struct ContentView: View {
             s.themeTick += 1
         }
         .onAppear { mon.refresh(queue: s.queue) }
+        .onChange(of: mon.connectionProblem) { problem in
+            if let p = problem { s.logLine(p) }
+        }
+        .alert("Check the printer", isPresented: Binding(
+            get: { s.printWarning != nil },
+            set: { if !$0 { s.printWarning = nil } })) {
+            Button("Print anyway") { s.printAnyway() }
+            if s.printWarningIsPaper {
+                Button("Print, don't warn about paper again") { s.printAndStopPaperCheck() }
+            }
+            Button("Cancel", role: .cancel) { s.printWarning = nil }
+        } message: {
+            Text(s.printWarning ?? "")
+        }
         .onReceive(Timer.publish(every: 3, on: .main, in: .common).autoconnect()) { _ in
             mon.refresh(queue: s.queue)
         }
@@ -64,12 +78,14 @@ struct ContentView: View {
                     }
                     .pickerStyle(.inline)
                     Divider()
-                    Button("Show Log") { s.tab = .log }
+                    Toggle("Show Date Photo Taken", isOn: $s.showDateTaken)
+                    Toggle("Warn When Printer Paper Setting Differs", isOn: $s.checkPaperSize)
+                    Button(s.tab == .log ? "Hide Log" : "Show Log") { s.toggleLog() }
                         .keyboardShortcut("l", modifiers: .command)
                 } label: {
                     Image(systemName: s.palette.safelight ? "moon.fill" : "sun.max")
                 }
-                .help("Theme and log")
+                .help("Theme, display and log")
             }
             ToolbarItem(placement: .primaryAction) {
                 if showStatus { StatusPill() }
@@ -156,7 +172,7 @@ struct PreviewPane: View {
                                                      hCenter: s.hAlign == .center,
                                                      vCenter: s.vAlign == .middle,
                                                      onScale: { s.customScale = $0 })
-                                        : nil)
+                                        : halfResize(l))
                     } else if let blocked = s.pdfBlockedURL {
                         VStack(spacing: 12) {
                             Image(systemName: "doc.fill")
@@ -206,6 +222,19 @@ struct PreviewPane: View {
             }
         }
         .background(s.palette.pane)
+    }
+}
+
+extension PreviewPane {
+    /// Drag handles for half-sheet mode. The "scale" being dragged is the photo's long edge in inches.
+    fileprivate func halfResize(_ l: LayoutResult) -> ResizeInfo? {
+        guard s.mode == .half, let most = l.halfMaxLong else { return nil }
+        let side = s.halfPosition
+        return ResizeInfo(scale: Double(max(l.rect.width, l.rect.height)) / 72,
+                          hCenter: side == .top || side == .bottom,
+                          vCenter: side == .left || side == .right,
+                          onScale: { s.halfSize = $0 },
+                          limit: most / 72)
     }
 }
 
@@ -263,7 +292,7 @@ struct PagePreview: View {
                 let cur = max(info.scale, 0.0001)
                 let baseW = Double(r.width) / cur
                 let baseH = Double(r.height) / cur
-                let maxScale = min(layout.pageW / baseW, layout.pageH / baseH)
+                let maxScale = info.limit ?? min(layout.pageW / baseW, layout.pageH / baseH)
                 let half = CornerHandle.size / 2
                 ForEach(ResizeCorner.allCases) { c in
                     let px: CGFloat = (c.isRight ? r.maxX : r.minX) * scale
@@ -341,13 +370,14 @@ struct FeedArrow: View {
     }
 }
 
-// MARK: - Drag to resize (Custom layout)
+// MARK: - Drag to resize (Custom and Half sheet layouts)
 
 struct ResizeInfo {
     var scale: Double           // current custom scale, 1 = 100%
     var hCenter: Bool           // photo grows from the middle sideways
     var vCenter: Bool           // photo grows from the middle up and down
     var onScale: (Double) -> Void
+    var limit: Double? = nil    // largest scale allowed; nil means as big as the page
 }
 
 enum ResizeCorner: CaseIterable, Identifiable {
@@ -369,7 +399,7 @@ struct CornerHandle: View {
     let previewScale: CGFloat   // screen points per page point
     let maxScale: Double
 
-    @State private var startScale: Double?
+    @ViewState private var startScale: Double?
 
     var body: some View {
         Rectangle()
@@ -404,7 +434,7 @@ struct CornerHandle: View {
 
 struct ControlsPane: View {
     @EnvironmentObject var s: AppState
-    @State private var showPapers = false
+    @ViewState private var showPapers = false
 
     private let numberFormat = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...2))
 
@@ -502,6 +532,19 @@ struct ControlsPane: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
+                        HStack {
+                            Text("W")
+                            TextField("", value: halfWidthBinding, format: numberFormat)
+                                .frame(width: 60)
+                            Text("H")
+                            TextField("", value: halfHeightBinding, format: numberFormat)
+                                .frame(width: 60)
+                            Text(s.unitName)
+                            Spacer(minLength: 0)
+                            Button("Fill half") { s.halfSize = 0 }
+                                .controlSize(.small)
+                                .disabled(s.halfSize == 0)
+                        }
                         Text("Leaves the other half free for a second print of the same size, at least \(halfGapText) away.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -541,12 +584,6 @@ struct ControlsPane: View {
                     }
                     .labelsHidden()
                     GamutAdviceView()
-                    if let note = s.fitNote {
-                        Text(note)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
                     switchRow("Black point compensation", $s.blackPoint,
                               help: "Maps the photo's darkest black to the paper's darkest black so shadows keep their detail")
 
@@ -715,14 +752,12 @@ struct ControlsPane: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer(minLength: 0)
-                if s.imageURL != nil {
-                    dateTakenBadge
-                }
             }
             if s.imageURL != nil {
                 Text("\(Int(s.pixelSize.width)) × \(Int(s.pixelSize.height)) px · \(Int(s.sourceDPI)) ppi · \(s.sourceProfileName)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if s.showDateTaken { dateTakenLine }
             }
         }
     }
@@ -740,25 +775,20 @@ struct ControlsPane: View {
         }
     }
 
-    /// The date the photo was taken, to write on the back of the print.
-    private var dateTakenBadge: some View {
-        Group {
-            if let d = s.dateTaken {
-                Text(d.formatted(date: .abbreviated, time: .omitted))
-                    .font(.callout.weight(.semibold))
-                    .padding(.horizontal, 8).padding(.vertical, 2)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(s.palette.tile))
-                    .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(s.palette.line, lineWidth: 1))
-                    .textSelection(.enabled)
-                    .help("Photo taken \(d.formatted(date: .long, time: .shortened))")
-            } else {
-                Text("No date")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .help("This file has no capture date in its metadata")
-            }
+    /// The date the photo was taken, to write on the back of the print. Same style as the line above it.
+    @ViewBuilder private var dateTakenLine: some View {
+        if let d = s.dateTaken {
+            Text("Date photo taken: \(d.formatted(date: .abbreviated, time: .omitted))")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .help("Photo taken \(d.formatted(date: .long, time: .shortened))")
+        } else if !s.isPDF {
+            Text("Date photo taken: not in this file")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .help("This file has no capture date in its metadata")
         }
-        .fixedSize()
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -792,6 +822,26 @@ struct ControlsPane: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .padding(.top, 2)
+    }
+
+    private var halfWidthBinding: Binding<Double> { halfSideBinding(width: true) }
+    private var halfHeightBinding: Binding<Double> { halfSideBinding(width: false) }
+
+    /// One side of the half-sheet photo. Typing either side sets the other from the photo's shape.
+    private func halfSideBinding(width: Bool) -> Binding<Double> {
+        Binding(get: {
+                    guard let r = s.layout?.rect else { return 0 }
+                    return Double(width ? r.width : r.height) / 72 * s.unitFactor
+                },
+                set: { v in
+                    let side = Double(width ? s.pixelSize.width : s.pixelSize.height)
+                    let long = Double(max(s.pixelSize.width, s.pixelSize.height))
+                    guard v > 0, side > 0, let r = s.layout?.rect else { return }
+                    // Leaving the field without a real change keeps "fill" as it is.
+                    let shown = Double(width ? r.width : r.height) / 72 * s.unitFactor
+                    if abs(v - shown) < 0.006 { return }
+                    s.halfSize = v / s.unitFactor * long / side
+                })
     }
 
     private var scaleBinding: Binding<Double> {
@@ -833,14 +883,21 @@ struct ControlsPane: View {
 struct GamutAdviceView: View {
     @EnvironmentObject var s: AppState
 
+    /// A calm note about colors this paper can't print. It only looks like a warning when those colors
+    /// move a lot (an average shift of 10 or more, where the difference is obvious). There's no Auto-fit:
+    /// lowering saturation for the whole photo dulled colors that printed fine.
     var body: some View {
-        if let tip = s.gamutTip {
+        if let tip = s.gamutTip, let r = s.gamutReport {
+            let strong = r.meanShift >= 10
+            let pct = r.outFraction * 100
+            let pctText = pct < 10 ? String(format: "%.1f%%", pct) : String(format: "%.0f%%", pct)
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(s.palette.accent)
-                    Text(tip.text)
+                    Image(systemName: strong ? "exclamationmark.triangle.fill" : "info.circle")
+                        .foregroundStyle(strong ? s.palette.accent : Color.secondary)
+                    Text("About \(pctText) of this photo is outside what this paper can print. Relative keeps everything else exact; Perceptual compresses all colors to fit." + (strong ? " Those colors move a lot here, so compare both with Preview PDF." : ""))
                         .font(.caption)
+                        .foregroundStyle(strong ? Color.primary : Color.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack(spacing: 8) {
@@ -850,18 +907,14 @@ struct GamutAdviceView: View {
                     if !s.showGamut {
                         Button("Show where") { s.showGamut = true }
                     }
-                    if let r = s.gamutReport, r.outFraction >= 0.02 {
-                        Button(s.fitting ? "Fitting…" : "Auto-fit") { s.fitColorsToPaper() }
-                            .disabled(s.fitting)
-                            .help("Lowers Saturation just enough to bring the photo (nearly) inside what this paper can print")
-                    }
                 }
                 .controlSize(.small)
             }
-            .padding(12)
+            .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 6).fill(s.palette.tile))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(s.palette.accent.opacity(0.6), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(strong ? s.palette.accent.opacity(0.6) : Color.clear, lineWidth: 1))
         }
     }
 }

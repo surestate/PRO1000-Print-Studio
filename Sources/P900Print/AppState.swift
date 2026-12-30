@@ -19,6 +19,7 @@ struct PrintSession: Identifiable {
     var orientation: PaperOrientation = .auto
     var border: Double = 0
     var customScale: Double = 1
+    var halfSize: Double = 0
     var copies = 1
     var paperID = ""
     var sheetID = "a4"
@@ -42,7 +43,14 @@ struct PrintSession: Identifiable {
 final class AppState: ObservableObject {
     static let shared = AppState()
 
-    @Published var tab: AppTab = .print
+    @Published var tab: AppTab = .print {
+        didSet { if tab == .log, oldValue != .log { logReturnTab = oldValue } }
+    }
+    /// The tab the log was opened from, so Done goes back there.
+    var logReturnTab: AppTab = .print
+
+    /// Shows the log, or goes back to the tab it was opened from.
+    func toggleLog() { tab = tab == .log ? logReturnTab : .log }
     @Published var themeChoice: ThemeChoice = .room {
         didSet { UserDefaults.standard.set(themeChoice.rawValue, forKey: "theme") }
     }
@@ -96,6 +104,8 @@ final class AppState: ObservableObject {
         }
     }
     @Published var customScale: Double = 1
+    /// Half sheet: the photo's long edge in inches. 0 fills the half.
+    @Published var halfSize: Double = 0
     /// Midtone brightness for this photo, -50...50. Starts at 0 for every new photo.
     @Published var brightness: Double = 0 { didSet { scheduleGamutRefresh() } }
     /// Contrast for this photo, -50...50. Positive adds an S-curve.
@@ -119,6 +129,11 @@ final class AppState: ObservableObject {
     @Published var halfPosition: HalfPosition = .top { didSet { save() } }
     @Published var cropMarks: Bool = false { didSet { save() } }
     @Published var useCM: Bool = false { didSet { save() } }
+    /// Shows the capture date under the file details. Some cameras don't set it, so it can be turned off.
+    @Published var showDateTaken: Bool = true { didSet { save() } }
+    /// Compares the paper set on the printer with the selected sheet before printing. Many people
+    /// never set it on the printer, so it can be turned off.
+    @Published var checkPaperSize: Bool = true { didSet { save() } }
 
     // Color
     @Published var intent: Intent = .relative { didSet { save(); scheduleGamutRefresh() } }
@@ -191,10 +206,17 @@ final class AppState: ObservableObject {
     @Published var activeID = UUID()
 
     private var allowQueueUntil = Date.distantPast
+    /// Problems the printer reported just before a print, shown as a Print anyway / Cancel question.
+    @Published var printWarning: String?
+    /// True when one of the problems in printWarning is the paper size check, so it can be turned off there.
+    @Published var printWarningIsPaper = false
     private var allowCancelUntil = Date.distantPast
 
     private let inbox = InboxWatcher()
     private var pendingSettings: [String: String]?
+    /// True while init reads the saved settings. Each one it sets fires didSet, and saving at that point
+    /// would write the defaults of the settings not read yet over the saved ones.
+    private var restoringSettings = true
 
     init() {
         let d = UserDefaults.standard
@@ -208,6 +230,8 @@ final class AppState: ObservableObject {
         if d.object(forKey: "cropMarks") != nil { cropMarks = d.bool(forKey: "cropMarks") }
         if d.object(forKey: "border") != nil { border = d.double(forKey: "border") }
         if d.object(forKey: "useCM") != nil { useCM = d.bool(forKey: "useCM") }
+        if d.object(forKey: "showDateTaken") != nil { showDateTaken = d.bool(forKey: "showDateTaken") }
+        if d.object(forKey: "checkPaperSize") != nil { checkPaperSize = d.bool(forKey: "checkPaperSize") }
         if let v = d.string(forKey: "theme"), let t = ThemeChoice(rawValue: v) { themeChoice = t }
         if d.object(forKey: "blackPoint") != nil { blackPoint = d.bool(forKey: "blackPoint") }
         if d.object(forKey: "tagV2") != nil { tagWithPaperProfile = d.bool(forKey: "tagV2") }
@@ -220,6 +244,7 @@ final class AppState: ObservableObject {
         }
         rebuildPapers()
         sessions = [PrintSession(id: activeID)]
+        restoringSettings = false
     }
 
     // MARK: Gamut check
@@ -367,6 +392,7 @@ final class AppState: ObservableObject {
     // MARK: Persistence
 
     private func save() {
+        guard !restoringSettings else { return }
         let d = UserDefaults.standard
         d.set(paperID, forKey: "paperID")
         d.set(sheetID, forKey: "sheetID")
@@ -381,6 +407,8 @@ final class AppState: ObservableObject {
         d.set(cropMarks, forKey: "cropMarks")
         d.set(border, forKey: "border")
         d.set(useCM, forKey: "useCM")
+        d.set(showDateTaken, forKey: "showDateTaken")
+        d.set(checkPaperSize, forKey: "checkPaperSize")
     }
 
     private func saveOverrides() {
@@ -437,7 +465,7 @@ final class AppState: ObservableObject {
                                     pixels: pixelSize, dpi: sourceDPI,
                                     borderInches: border, customScale: customScale,
                                     hAlign: hAlign, vAlign: vAlign, half: halfPosition,
-                                    cropMarks: cropMarks)
+                                    cropMarks: cropMarks, halfLongInches: halfSize)
     }
 
     /// Units for lengths shown in the controls. Everything is stored in inches.
@@ -479,7 +507,12 @@ final class AppState: ObservableObject {
             let ends = max(0, (Double(l.rect.height) - l.pageH) / 2) / 72 * 25.4
             s += String(format: ", faded areas cut off (%.0f mm each side, %.0f mm top and bottom), red band about 3 mm more", sides, ends)
         }
-        if mode == .half { s += ", other half left free" }
+        if mode == .half {
+            s += ", other half left free"
+            if let most = l.halfMaxLong, halfSize * 72 > most + 0.5 {
+                s += ", shrunk to fit the half"
+            }
+        }
         if mode == .custom {
             let printableW = (l.pageW - 2 * l.margin) / 72
             let printableH = (l.pageH - 2 * l.margin) / 72
@@ -550,7 +583,7 @@ final class AppState: ObservableObject {
         x.imageURL = imageURL; x.preview = preview; x.pixelSize = pixelSize
         x.sourceDPI = sourceDPI; x.sourceProfileName = sourceProfileName; x.dateTaken = dateTaken
         x.mode = mode; x.orientation = orientation; x.border = border
-        x.customScale = customScale; x.copies = copies
+        x.customScale = customScale; x.halfSize = halfSize; x.copies = copies
         x.paperID = paperID; x.sheetID = sheetID
         x.hAlign = hAlign; x.vAlign = vAlign; x.halfPosition = halfPosition
         x.cropMarks = cropMarks; x.brightness = brightness; x.contrast = contrast; x.saturation = saturation; x.logText = logText
@@ -563,7 +596,7 @@ final class AppState: ObservableObject {
         imageURL = x.imageURL; preview = x.preview; pixelSize = x.pixelSize
         sourceDPI = x.sourceDPI; sourceProfileName = x.sourceProfileName; dateTaken = x.dateTaken
         mode = x.mode; orientation = x.orientation; border = x.border
-        customScale = x.customScale; copies = x.copies
+        customScale = x.customScale; halfSize = x.halfSize; copies = x.copies
         if !x.paperID.isEmpty { paperID = x.paperID }
         sheetID = x.sheetID
         hAlign = x.hAlign; vAlign = x.vAlign; halfPosition = x.halfPosition
@@ -591,6 +624,7 @@ final class AppState: ObservableObject {
         mode = .fit
         orientation = .auto
         customScale = 1
+        halfSize = 0
         brightness = 0
         contrast = 0
         saturation = 0
@@ -708,6 +742,7 @@ final class AppState: ObservableObject {
                     self.sourceProfileName = profile
                     self.dateTaken = taken
                     self.customScale = 1
+                    self.halfSize = 0
                     self.brightness = 0
                     self.contrast = 0
                     self.saturation = 0
@@ -723,6 +758,7 @@ final class AppState: ObservableObject {
                     x.sourceProfileName = profile
                     x.dateTaken = taken
                     x.customScale = 1
+                    x.halfSize = 0
                     x.brightness = 0
                     x.contrast = 0
                     x.saturation = 0
@@ -816,6 +852,7 @@ final class AppState: ObservableObject {
          "tagProfile": tagWithPaperProfile ? "1" : "0",
          "paperID": paperID, "sheetID": sheetID, "orientation": orientation.rawValue,
          "mode": mode.rawValue, "border": String(border), "customScale": String(customScale),
+         "halfSize": String(halfSize),
          "brightness": String(brightness), "contrast": String(contrast), "saturation": String(saturation),
          "hAlign": hAlign.rawValue, "vAlign": vAlign.rawValue, "half": halfPosition.rawValue,
          "cropMarks": cropMarks ? "1" : "0", "intent": intent.rawValue,
@@ -853,6 +890,7 @@ final class AppState: ObservableObject {
         if let v = d["mode"], let m = LayoutMode(rawValue: v) { mode = m }
         if let v = d["border"], let x = Double(v) { border = x }
         if let v = d["customScale"], let x = Double(v), x > 0 { customScale = x }
+        halfSize = max(d["halfSize"].flatMap { Double($0) } ?? 0, 0)
         if let v = d["brightness"], let x = Double(v) { brightness = min(max(x, Tone.range.lowerBound), Tone.range.upperBound) }
         if let v = d["contrast"], let x = Double(v) { contrast = min(max(x, Tone.range.lowerBound), Tone.range.upperBound) }
         if let v = d["saturation"], let x = Double(v) { saturation = min(max(x, Tone.range.lowerBound), Tone.range.upperBound) }
@@ -901,9 +939,22 @@ final class AppState: ObservableObject {
 
     // MARK: Printing
 
-    func startPrint(dryRun: Bool) {
+    /// Sends the print the person was just warned about, without asking the printer again.
+    func printAnyway() {
+        printWarning = nil
+        startPrint(dryRun: false, skipChecks: true)
+    }
+
+    /// Prints, and stops comparing the printer's paper setting from now on (View menu turns it back on).
+    func printAndStopPaperCheck() {
+        checkPaperSize = false
+        logLine("Paper setting warning turned off. Turn it back on in the View menu (Warn When Printer Paper Setting Differs).")
+        printAnyway()
+    }
+
+    func startPrint(dryRun: Bool, skipChecks: Bool = false) {
         if tab == .negative { NegativeState.shared.print(dryRun: dryRun); return }
-        if isPDF { startPDFPrint(dryRun: dryRun); return }
+        if isPDF { startPDFPrint(dryRun: dryRun, skipChecks: skipChecks); return }
         guard !isBusy, let url = imageURL, let paper = selectedPaper, let lay = layout else { return }
         if !dryRun {
             guard let found = Spooler.resolveQueue(queue) else {
@@ -925,6 +976,9 @@ final class AppState: ObservableObject {
         let settingsSnapshot = currentSettings()
         let allowedUntil = allowQueueUntil
         let q = queue
+        let sheetSnapshot = selectedSheet
+        let cmSnapshot = useCM
+        let paperSnapshot = checkPaperSize
         let previewSnapshot = preview
         let modeSnapshot = mode.rawValue
         isBusy = true
@@ -949,6 +1003,21 @@ final class AppState: ObservableObject {
                         return
                     }
                 }
+            }
+            if !dryRun && !skipChecks {
+                let found = PrinterCheck.warnings(queue: q, sheet: sheetSnapshot, useCM: cmSnapshot,
+                                                  checkPaper: paperSnapshot)
+                if !found.all.isEmpty {
+                    DispatchQueue.main.async {
+                        self?.isBusy = false
+                        self?.sendState = .idle
+                        self?.logLine("Not sent yet. " + found.all.joined(separator: " "))
+                        self?.printWarningIsPaper = found.paper != nil
+                        self?.printWarning = found.all.joined(separator: "\n\n")
+                    }
+                    return
+                }
+                if let note = found.note { DispatchQueue.main.async { self?.logLine(note) } }
             }
             do {
                 let result = try job.run(dryRun: dryRun)
@@ -976,7 +1045,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func startPDFPrint(dryRun: Bool) {
+    private func startPDFPrint(dryRun: Bool, skipChecks: Bool) {
         guard !isBusy, let url = imageURL, let paper = selectedPaper else { return }
         let pages = selectedPages
         guard !pages.isEmpty else { logLine("No pages selected."); return }
@@ -992,7 +1061,7 @@ final class AppState: ObservableObject {
         }
         let settings = LayoutSettings(mode: mode, orientation: orientation, border: border,
                                        customScale: customScale, hAlign: hAlign, vAlign: vAlign,
-                                       half: halfPosition, cropMarks: cropMarks)
+                                       half: halfPosition, cropMarks: cropMarks, halfSize: halfSize)
         let job = PDFPrintJob(url: url, pages: pages, settings: settings, sheet: selectedSheet,
                               paper: paper, intent: intent, blackPoint: blackPoint,
                               tagWithPaperProfile: tagWithPaperProfile || dryRun, queue: queue, copies: copies,
@@ -1004,6 +1073,9 @@ final class AppState: ObservableObject {
         let previewSnapshot = preview
         let modeSnapshot = mode.rawValue
         let q = queue
+        let sheetSnapshot = selectedSheet
+        let cmSnapshot = useCM
+        let paperSnapshot = checkPaperSize
         pdfStop.set(false)
         isBusy = true
         if !dryRun { sendState = .sending }
@@ -1026,6 +1098,21 @@ final class AppState: ObservableObject {
                         return
                     }
                 }
+            }
+            if !dryRun && !skipChecks {
+                let found = PrinterCheck.warnings(queue: q, sheet: sheetSnapshot, useCM: cmSnapshot,
+                                                  checkPaper: paperSnapshot)
+                if !found.all.isEmpty {
+                    DispatchQueue.main.async {
+                        self?.isBusy = false
+                        self?.sendState = .idle
+                        self?.logLine("Not sent yet. " + found.all.joined(separator: " "))
+                        self?.printWarningIsPaper = found.paper != nil
+                        self?.printWarning = found.all.joined(separator: "\n\n")
+                    }
+                    return
+                }
+                if let note = found.note { DispatchQueue.main.async { self?.logLine(note) } }
             }
             do {
                 let stop = self?.pdfStop ?? StopFlag()
@@ -1080,8 +1167,7 @@ final class AppState: ObservableObject {
         let q = queue
         let allowedUntil = allowCancelUntil
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let status = (InkReader.shell("/usr/bin/lpstat", ["-p", q]) ?? "").lowercased()
-            if status.contains("now printing") && Date() >= allowedUntil {
+            if CUPS.printer(q)?.isPrinting == true && Date() >= allowedUntil {
                 DispatchQueue.main.async {
                     self?.isBusy = false
                     self?.allowCancelUntil = Date().addingTimeInterval(20)
@@ -1089,14 +1175,11 @@ final class AppState: ObservableObject {
                 }
                 return
             }
-            // lpstat -o lines start with the job ID, e.g. "Canon_PRO_1000_series-12 noah 123456 ..."
-            let queued = (InkReader.shell("/usr/bin/lpstat", ["-o", q]) ?? "")
-                .split(separator: "\n")
-                .compactMap { $0.split(separator: " ").first.map(String.init) }
-            _ = InkReader.shell("/usr/bin/cancel", ["-a", q])
+            // Job IDs look like "EPSON_SC_P900_Series-12", the same form the history stores.
+            let queued = CUPS.jobs(q).map(\.fullID)
+            CUPS.cancelAll(q)
             Thread.sleep(forTimeInterval: 4)
-            let after = (InkReader.shell("/usr/bin/lpstat", ["-p", q]) ?? "").lowercased()
-            let wentOffline = after.contains("offline") || after.contains("disabled") || after.contains("paused")
+            let wentOffline = CUPS.printer(q)?.isOffline ?? false
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.isBusy = false

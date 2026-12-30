@@ -19,11 +19,23 @@ struct P900PrintApp: App {
                 .environmentObject(state)
         }
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About PRO-1000 Print Studio") { Support.showAbout() }
+            }
+            CommandGroup(replacing: .help) {
+                Button("Support Print Studio…") { NSWorkspace.shared.open(Support.shopURL) }
+            }
             CommandGroup(replacing: .newItem) {
                 Button("New Print") { state.newPrint() }
                     .keyboardShortcut("n", modifiers: .command)
                 Button("Open Image…") { state.openPanel() }
                     .keyboardShortcut("o", modifiers: .command)
+            }
+            CommandGroup(after: .toolbar) {
+                Toggle("Show Date Photo Taken", isOn: Binding(get: { state.showDateTaken },
+                                                              set: { state.showDateTaken = $0 }))
+                Toggle("Warn When Printer Paper Setting Differs", isOn: Binding(get: { state.checkPaperSize },
+                                                                         set: { state.checkPaperSize = $0 }))
             }
             CommandGroup(replacing: .printItem) {
                 Button("Print") { state.startPrint(dryRun: false) }
@@ -35,6 +47,26 @@ struct P900PrintApp: App {
                 .environmentObject(state)
         }
         .defaultSize(width: 780, height: 720)
+    }
+}
+
+/// Print Studio is free. A quiet pointer to the shop, only in the About box and the Help menu.
+enum Support {
+    static let shopURL = URL(string: "https://shop.noahkalina.com")!
+
+    static func showAbout() {
+        let text = NSMutableAttributedString(
+            string: "Print Studio is free. If you enjoy it, consider collecting a print from ",
+            attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.labelColor])
+        text.append(NSAttributedString(string: "shop.noahkalina.com",
+                                       attributes: [.font: NSFont.systemFont(ofSize: 11), .link: shopURL]))
+        text.append(NSAttributedString(string: ".",
+                                       attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.labelColor]))
+        let center = NSMutableParagraphStyle()
+        center.alignment = .center
+        text.addAttribute(.paragraphStyle, value: center, range: NSRange(location: 0, length: text.length))
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: text])
+        NSApp.activate(ignoringOtherApps: true)
     }
 }
 

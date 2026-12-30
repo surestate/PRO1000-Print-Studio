@@ -674,7 +674,7 @@ extension PrintStats {
 struct NegativeView: View {
     @EnvironmentObject var s: AppState
     @ObservedObject private var n = NegativeState.shared
-    @State private var showLog = false
+    @ViewState private var showLog = false
 
     var body: some View {
         HStack(spacing: 0) {

@@ -186,6 +186,7 @@ struct LayoutResult {
     var otherCell: CGRect?  // the free half in half-sheet mode
     var cropMarks: Bool
     var markScale: Double   // crop mark size for this sheet
+    var halfMaxLong: Double? = nil  // half-sheet mode: longest photo edge that fits the half, points
 }
 
 enum LayoutEngine {
@@ -211,7 +212,8 @@ enum LayoutEngine {
                         hAlign: HAlign,
                         vAlign: VAlign,
                         half: HalfPosition,
-                        cropMarks: Bool) -> LayoutResult {
+                        cropMarks: Bool,
+                        halfLongInches: Double = 0) -> LayoutResult {
         let pw = max(Double(pixels.width), 1)
         let ph = max(Double(pixels.height), 1)
         let aspect = pw / ph
@@ -235,6 +237,7 @@ enum LayoutEngine {
 
         var rect: CGRect
         var other: CGRect? = nil
+        var halfMaxLong: Double? = nil
         let b = bleed ? 0 : min(max(borderInches, 0), maxBorderInches) * 72   // white border around the photo, points
 
         switch mode {
@@ -300,13 +303,21 @@ enum LayoutEngine {
                 h = Double(inner.height)
                 w = h * aspect
             }
+            // 0 fills the half. A chosen size sets the photo's long edge, never bigger than the half holds.
+            halfMaxLong = max(w, h)
+            if halfLongInches > 0 {
+                let k = min(halfLongInches * 72 / max(w, h), 1)
+                w *= k
+                h *= k
+            }
             rect = place(w, h, in: inner, hAlign: ha, vAlign: va)
         }
 
         return LayoutResult(canvasW: canvasW, canvasH: canvasH, pageW: pageW, pageH: pageH,
                             landscape: landscape, bleed: bleed, margin: sheet.margin,
                             rect: rect, trim: rect.insetBy(dx: CGFloat(-b), dy: CGFloat(-b)),
-                            otherCell: other, cropMarks: marks, markScale: sheet.markScale)
+                            otherCell: other, cropMarks: marks, markScale: sheet.markScale,
+                            halfMaxLong: halfMaxLong)
     }
 
     /// Puts a w x h box inside avail using the alignment. If the box is bigger than the space, it is centered.
@@ -342,12 +353,28 @@ struct PaperOverride: Codable {
 
 enum PaperCatalog {
     static func displayName(for file: String) -> String {
+        let known: [String: String] = [
+            "cifa_p900_baryta2_310_p_bk": "Canson Baryta II",
+            "cifa_p900_ragphot310_m_bk": "Canson Rag Photographique",
+            "Hannemuele_PhotoRag": "Hahnemühle Photo Rag",
+        ]
+        if let k = known[(file as NSString).deletingPathExtension] { return k }
         var base = (file as NSString).deletingPathExtension
         if base.hasPrefix("CN_PRO-1000_500_") {
             return "Canon " + splitCamel(String(base.dropFirst("CN_PRO-1000_500_".count)))
         }
         base = base.replacingOccurrences(of: "_", with: " ")
         return base
+    }
+
+    /// Print history stores the paper name, so records saved under an older, longer name
+    /// are renamed on load. That keeps one paper from being counted as two.
+    static func currentName(_ saved: String) -> String {
+        let renamed = [
+            "Canson Baryta II 310 (Cifa)": "Canson Baryta II",
+            "Canson Rag Photographique 310 (Cifa)": "Canson Rag Photographique",
+        ]
+        return renamed[saved] ?? saved
     }
 
     static func splitCamel(_ s: String) -> String {

@@ -97,10 +97,10 @@ struct NegativeLogRow: View {
     let record: PrintRecord
     let close: () -> Void
 
-    @State private var results: [NegativeResult] = []
-    @State private var loaded = false
-    @State private var error = ""
-    @State private var removing: UUID?
+    @ViewState private var results: [NegativeResult] = []
+    @ViewState private var loaded = false
+    @ViewState private var error = ""
+    @ViewState private var removing: UUID?
 
     private var folder: URL { URL(fileURLWithPath: record.folder ?? "") }
 

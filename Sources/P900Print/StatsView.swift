@@ -5,7 +5,7 @@ struct StatsView: View {
     @EnvironmentObject var s: AppState
     @ObservedObject var stats = PrintStats.shared
     @ObservedObject var mon = PrinterMonitor.shared
-    @State private var showLevels = false
+    @ViewState private var showLevels = false
     @Environment(\.openWindow) private var openWindow
     /// How many prints the Printer tab shows. The rest are in the All Prints window.
     private let recentCount = 10
@@ -81,11 +81,20 @@ struct StatsView: View {
             VStack(spacing: 8) {
                 ForEach(rows) { r in inkRow(r) }
             }
+            if let checked = stats.lastChecked {
+                Text("Last checked \(checked.formatted(date: .abbreviated, time: .standard))")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             if let last = stats.snapshots.last {
-                Text("Updated \(last.date.formatted(date: .abbreviated, time: .shortened)) (\(last.source == "cups" ? "read from the printer" : "typed in"))")
+                Text("Levels last changed \(last.date.formatted(date: .abbreviated, time: .shortened)) (\(last.source == "cups" ? "read from the printer" : "typed in"))")
                     .font(.caption).foregroundStyle(.secondary)
             } else {
                 Text("No levels recorded yet.").font(.caption).foregroundStyle(.secondary)
+            }
+            // Say so when a check was skipped or failed, so old numbers don't pass as fresh.
+            if !stats.readNote.isEmpty && stats.readNote != "Levels read from the printer." {
+                Text(stats.readNote)
+                    .font(.caption).foregroundStyle(s.palette.accent)
             }
         }
     }
@@ -233,7 +242,7 @@ struct LevelsSheet: View {
     @ObservedObject var stats: PrintStats
     let queue: String
     @Environment(\.dismiss) private var dismiss
-    @State private var values: [Int] = []
+    @ViewState private var values: [Int] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -285,8 +294,8 @@ struct HistoryRow: View {
     let record: PrintRecord
     /// Runs after Print again, so a second window can bring the main window forward.
     var afterReprint: (() -> Void)? = nil
-    @State private var thumb: NSImage?
-    @State private var confirmRemove = false
+    @ViewState private var thumb: NSImage?
+    @ViewState private var confirmRemove = false
 
     private var sheetLabel: String {
         SheetSize.all.first(where: { $0.id == record.sheetID })?.label ?? record.sheetID
@@ -347,7 +356,7 @@ struct AllPrintsView: View {
     @EnvironmentObject var s: AppState
     @ObservedObject var stats = PrintStats.shared
     @Environment(\.openWindow) private var openWindow
-    @State private var query = ""
+    @ViewState private var query = ""
 
     private func sheetLabel(_ id: String) -> String {
         SheetSize.all.first(where: { $0.id == id })?.label ?? id

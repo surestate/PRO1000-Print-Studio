@@ -16,50 +16,45 @@ final class PrinterMonitor: ObservableObject {
     @Published var phase: PrinterPhase = .unknown
     @Published var jobs: [QueuedJob] = []
     @Published var detail = ""
+    /// Set when a job has waited over a minute and the queue says it can't reach the printer.
+    @Published var connectionProblem: String?
     private var busy = false
-
-    private static let dateFormat: DateFormatter = {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.dateFormat = "EEE MMM d HH:mm:ss yyyy"
-        return f
-    }()
 
     func refresh(queue: String) {
         guard !busy else { return }
         busy = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let pOut = InkReader.shell("/usr/bin/lpstat", ["-p", queue, "-l"]) ?? ""
-            let oOut = InkReader.shell("/usr/bin/lpstat", ["-o", queue]) ?? ""
-            let low = pOut.lowercased()
-
-            var jobs: [QueuedJob] = []
-            for raw in oOut.split(separator: "\n") {
-                let parts = raw.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
-                guard parts.count >= 3, parts[0].hasPrefix(queue) else { continue }
-                let dateText = parts.dropFirst(3).joined(separator: " ")
-                jobs.append(QueuedJob(id: parts[0], user: parts[1], bytes: Int(parts[2]) ?? 0,
-                                      created: Self.dateFormat.date(from: dateText)))
+            let printer = CUPS.printer(queue)
+            let jobs = CUPS.jobs(queue).map {
+                QueuedJob(id: $0.fullID, user: $0.user, bytes: $0.bytes, created: $0.created)
             }
 
             var phase: PrinterPhase
             var detail = ""
-            if pOut.isEmpty {
-                phase = .unknown
-            } else if low.contains("offline") || low.contains("disabled") || low.contains("paused") {
-                phase = .offline
-                detail = pOut.split(separator: "\n")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                    .first { let l = $0.lowercased(); return l.contains("offline") || l.contains("paused") || l.contains("disabled") } ?? ""
-            } else if low.contains("now printing") {
-                phase = .printing
-            } else if !jobs.isEmpty {
-                phase = .waiting
+            if let p = printer {
+                if p.isOffline {
+                    phase = .offline
+                    detail = p.problemText
+                } else if p.isPrinting {
+                    phase = .printing
+                } else if !jobs.isEmpty {
+                    phase = .waiting
+                } else {
+                    phase = .idle
+                }
             } else {
-                phase = .idle
+                phase = .unknown
+            }
+
+            // A job that has waited over a minute: check whether CUPS is failing to reach the printer.
+            var problem: String? = nil
+            if let oldest = jobs.compactMap(\.created).min(), Date().timeIntervalSince(oldest) > 60 {
+                problem = PrinterCheck.connectionProblem(queue: queue)
+                if problem != nil { detail = "Can't reach the printer" }
             }
 
             DispatchQueue.main.async {
+                self?.connectionProblem = problem
                 self?.phase = phase
                 self?.jobs = jobs
                 self?.detail = detail
@@ -74,7 +69,7 @@ struct StatusPill: View {
     @EnvironmentObject var s: AppState
     @ObservedObject var mon = PrinterMonitor.shared
     @ObservedObject var stats = PrintStats.shared
-    @State private var now = Date()
+    @ViewState private var now = Date()
 
     private var color: Color {
         switch mon.phase {
@@ -85,7 +80,10 @@ struct StatusPill: View {
         }
     }
 
+    private var warn: Bool { mon.phase == .offline || mon.connectionProblem != nil }
+
     private var label: String {
+        if mon.connectionProblem != nil { return "Can't reach printer" }
         switch mon.phase {
         case .unknown: return "Printer status unknown"
         case .idle: return "Printer idle"
@@ -107,8 +105,8 @@ struct StatusPill: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Circle().fill(color).frame(width: 8, height: 8)
-            Text(label).foregroundStyle(mon.phase == .offline ? s.palette.accent : Color.primary)
+            Circle().fill(warn ? s.palette.accent : color).frame(width: 8, height: 8)
+            Text(label).foregroundStyle(warn ? s.palette.accent : Color.primary)
             if let j = mon.jobs.first {
                 Text(title(j))
                     .foregroundStyle(.secondary)
@@ -126,7 +124,8 @@ struct StatusPill: View {
             }
         }
         .font(.caption)
-        .help(mon.phase == .offline ? "Check power and the network cable, or switch it off and on again." : "Printer status")
+        .help(mon.connectionProblem
+              ?? (mon.phase == .offline ? "Check power and the network cable, or switch it off and on again." : "Printer status"))
         .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { t in
             now = t
         }
